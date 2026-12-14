@@ -22,7 +22,7 @@ import {
   stepPhysics,
 } from '../engine/physics';
 import { sampleRouteAtDistance } from '../engine/routeProcessor';
-import { getHrZone, getPowerZone } from '../engine/zones';
+import { getHrZone, getPowerZone, suggestFtpFromTest } from '../engine/zones';
 import { LearnedResistanceMap } from '../engine/resistanceMap';
 import { ActiveRideCheckpoint, localStore } from '../storage/db';
 import {
@@ -306,19 +306,20 @@ export class RideController {
     const pos = sampleRouteAtDistance(this.route, this.physicsState.distanceM);
     const params = physicsParamsFromProfile(this.profile, this.settings.difficultyPct);
 
+    const signalLost = tel.stale || !tel.bridgeConnected;
     if (!this.manualPause) {
       this.physicsState = stepPhysics(
         this.physicsState,
-        tel.powerW,
-        tel.cadenceRpm,
+        signalLost ? 0 : tel.powerW,
+        signalLost ? 0 : tel.cadenceRpm,
         pos.grade,
         dt,
         params,
-        tel.stale || !tel.bridgeConnected
+        signalLost
       );
     }
 
-    const isPaused = this.manualPause || this.physicsState.paused || tel.stale || !tel.bridgeConnected;
+    const isPaused = this.manualPause || this.physicsState.paused;
 
     // 1 Hz recorder (spec: paused time excluded)
     if (!isPaused) {
@@ -464,14 +465,12 @@ export class RideController {
     }
     await localStore.saveRide(ride);
 
-    // Suggest new FTP if user completed an FTP test block (>= 60 samples)
-    let suggestedFtpW: number | null = null;
-    if (this.workout.category === 'ftp-test' && this.ftpTestPowerSamples.length >= 60) {
-      const avgBlock =
-        this.ftpTestPowerSamples.reduce((s, w) => s + w, 0) / this.ftpTestPowerSamples.length;
-      const mult = this.workout.id === 'ramp-test' ? 0.75 : 0.95;
-      suggestedFtpW = Math.round(avgBlock * mult);
-    }
+    // Suggest new FTP if the rider completed at least one full minute of a test block.
+    // Ramp tests use 75% of the best minute, not the average of the easy steps.
+    const suggestedFtpW =
+      this.workout.category === 'ftp-test'
+        ? suggestFtpFromTest(this.workout.id, this.ftpTestPowerSamples)
+        : null;
 
     this.onFinishCb?.({ ride, suggestedFtpW, completedRoute });
   }
@@ -770,7 +769,8 @@ export class RideController {
     const bannerSlot = this.hudEl.querySelector('#hud-banner-slot');
     if (bannerSlot) {
       if (tel.reconnecting || tel.stale || !tel.bridgeConnected) {
-        bannerSlot.innerHTML = `<div class="hud-center-banner" style="border-color:var(--danger);color:#fca5a5;">Bridge lost — paused (reconnecting automatically…)</div>`;
+        const coasting = !this.physicsState.paused && this.physicsState.speedMps > 0.3;
+        bannerSlot.innerHTML = `<div class="hud-center-banner" style="border-color:var(--danger);color:#fca5a5;">Bridge lost — ${coasting ? 'coasting' : 'paused'} (reconnecting automatically…)</div>`;
       } else if (this.manualPause) {
         bannerSlot.innerHTML = `<div class="hud-center-banner">Ride Paused — press Resume or P to continue</div>`;
       } else if (this.physicsState.paused && this.elapsedActiveSec < 2) {
@@ -812,7 +812,7 @@ export class RideController {
       pos.grade * 100,
       this.profile.ftpW,
       tel.cadenceRpm,
-      this.settings.difficultyPct,
+      physicsParamsFromProfile(this.profile, this.settings.difficultyPct),
       (w, c) => this.resistanceMap.lookup(w, c)
     );
     const cueCard = this.hudEl.querySelector('#hud-cue-card');

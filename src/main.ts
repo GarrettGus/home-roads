@@ -23,6 +23,7 @@ import {
   parseFitToRoute,
   parseGpxToRoute,
 } from './engine/fitCodec';
+import { uploadFitToStrava } from './engine/stravaUpload';
 import {
   buildFrielHrZones,
   computeWeeklySummary,
@@ -168,7 +169,7 @@ class HomeRoadsApp {
     // Pre-bake Saint Anthony Commute with real OSM + Esri Satellite + AWS Terrarium on first visit
     const defaultRoute = this.routes.find((r) => r.id === this.selectedRouteId);
     const existingDefaultBake = defaultRoute ? this.bakes.get(defaultRoute.id) : undefined;
-    if (defaultRoute && (!existingDefaultBake || existingDefaultBake.bakeVersion < 5)) {
+    if (defaultRoute && (!existingDefaultBake || existingDefaultBake.bakeVersion < 6)) {
       const bake = await bakeWorldForRoute(defaultRoute, { mode: 'curated-offline' });
       await localStore.saveBake(bake);
       this.bakes.set(defaultRoute.id, bake);
@@ -204,7 +205,7 @@ class HomeRoadsApp {
 
   private async ensureBaked(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles' = 'curated-offline', pmtilesFile?: File): Promise<WorldBake> {
     const existing = this.bakes.get(route.id);
-    if (mode === 'curated-offline' && existing && existing.bakeVersion >= 5) {
+    if (mode === 'curated-offline' && existing && existing.bakeVersion >= 6) {
       return existing;
     }
     this.bakingProgress = { stage: 'Starting real OSM + Satellite world bake…', pct: 5 };
@@ -1496,24 +1497,19 @@ class HomeRoadsApp {
     }
 
     try {
+      this.toast('Uploading FIT to Strava…');
       const bytes = encodeRideToFit(ride);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const form = new FormData();
-      form.append('file', new Blob([copy.buffer], { type: 'application/octet-stream' }), 'ride.fit');
-      form.append('data_type', 'fit');
-      form.append('name', `Home Roads — ${ride.routeName}`);
-      form.append('description', 'Recorded with Home Roads (© OpenStreetMap contributors)');
-
-      const resp = await fetch('https://www.strava.com/api/v3/uploads', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${this.settings.stravaAccessToken}` },
-        body: form,
+      const result = await uploadFitToStrava(bytes, this.settings.stravaAccessToken, {
+        name: `Home Roads — ${ride.routeName}`,
+        description: 'Recorded with Home Roads (© OpenStreetMap contributors)',
       });
-      if (!resp.ok) throw new Error(`Strava HTTP ${resp.status}`);
-      ride.exportedTo.strava = new Date().toISOString();
-      await localStore.saveRide(ride);
-      this.toast('Uploaded FIT activity to Strava!');
+      if (result.ok && result.activityId != null) {
+        ride.exportedTo.strava = new Date().toISOString();
+        await localStore.saveRide(ride);
+        this.toast(`Strava activity ${result.activityId} is ready.`);
+      } else {
+        this.toast(result.message);
+      }
     } catch (err) {
       this.toast(`Strava upload failed: ${(err as Error).message}`);
     }

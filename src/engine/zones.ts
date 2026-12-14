@@ -11,18 +11,13 @@ export const DEFAULT_POWER_ZONES: PowerZoneBand[] = [
 
 /**
  * Friel cycling heart rate zones derived from LTHR (default 190 bpm per spec).
- * Matches spec table:
- * Z1 Recovery: <81% (<154 at 190)
- * Z2 Aerobic: 81-89% (154-169)
- * Z3 Tempo: 90-93% (171-177)
- * Z4 Sub-threshold: 94-99% (179-188)
- * Z5a Super-threshold: 100-102% (190-194)
- * Z5b Aerobic capacity: 103-106% (196-201)
- * Z5c Anaerobic capacity: >106% (>201)
+ * Percent bands match the Friel table. BPM edges that rounding would leave
+ * uncovered (170, 178, 189, 195 at LTHR 190) are closed into the lower zone
+ * so every heart rate maps to exactly one band.
  */
 export function buildFrielHrZones(lthrBpm: number): HRZoneBand[] {
   const l = Math.max(110, Math.round(lthrBpm));
-  return [
+  const zones: HRZoneBand[] = [
     {
       zone: '1',
       name: 'Recovery',
@@ -87,6 +82,37 @@ export function buildFrielHrZones(lthrBpm: number): HRZoneBand[] {
       color: '#b91c1c',
     },
   ];
+  for (let i = 0; i < zones.length - 1; i++) {
+    zones[i].maxBpm = zones[i + 1].minBpm - 1;
+  }
+  return zones;
+}
+
+/**
+ * FTP suggestion from a recorded test.
+ * Ramp: 75% of the best complete 1-minute block.
+ * Twenty-minute (and any other test): 95% of the whole block average.
+ */
+export function suggestFtpFromTest(
+  workoutId: string,
+  samples: number[],
+  samplesPerMinute = 60
+): number | null {
+  if (samples.length < samplesPerMinute || samplesPerMinute < 1) return null;
+  if (workoutId === 'ramp-test') {
+    let best = 0;
+    let found = false;
+    for (let i = 0; i + samplesPerMinute <= samples.length; i += samplesPerMinute) {
+      let sum = 0;
+      for (let j = 0; j < samplesPerMinute; j++) sum += samples[i + j];
+      const avg = sum / samplesPerMinute;
+      if (avg > best) best = avg;
+      found = true;
+    }
+    return found ? Math.round(best * 0.75) : null;
+  }
+  const avg = samples.reduce((sum, w) => sum + w, 0) / samples.length;
+  return Math.round(avg * 0.95);
 }
 
 export function getHrZone(hrBpm: number | null, lthrBpm: number): HRZoneBand | null {
