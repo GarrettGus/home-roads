@@ -13,7 +13,7 @@ function writeFitMesg(encoder: Encoder, mesg: Record<string, unknown> & { mesgNu
 
 /**
  * Encodes a recorded Home Roads Ride into a standard binary Garmin FIT file (.fit)
- * at 1 Hz with sport=cycling, subSport=indoor_cycling, virtual GPS coordinates,
+ * at 1 Hz with sport=cycling, subSport=virtual_activity, virtual GPS coordinates,
  * elevation, virtual speed, distance, power, cadence, and heart rate.
  */
 export function encodeRideToFit(ride: Ride): Uint8Array {
@@ -33,6 +33,24 @@ export function encodeRideToFit(ride: Ride): Uint8Array {
     timeCreated: startFitTime,
   });
 
+  writeFitMesg(encoder, {
+    mesgNum: Profile.MesgNum.FILE_CREATOR,
+    softwareVersion: 1,
+    hardwareVersion: 1,
+  });
+
+  writeFitMesg(encoder, {
+    mesgNum: Profile.MesgNum.DEVICE_INFO,
+    timestamp: startFitTime,
+    deviceIndex: 'creator',
+    manufacturer: 'development',
+    product: 1,
+    productName: 'Home Roads',
+    serialNumber: 20261213,
+    softwareVersion: 0.1,
+    sourceType: 'local',
+  });
+
   // 2. Timer start event
   writeFitMesg(encoder, {
     mesgNum: Profile.MesgNum.EVENT,
@@ -50,7 +68,9 @@ export function encodeRideToFit(ride: Ride): Uint8Array {
       positionLat: Math.round(s.lat * DEG_TO_SEMICIRCLES),
       positionLong: Math.round(s.lon * DEG_TO_SEMICIRCLES),
       distance: Number(s.distanceM.toFixed(2)),
+      speed: Number(s.speedMps.toFixed(3)),
       enhancedSpeed: Number(s.speedMps.toFixed(3)),
+      altitude: Number(s.elevationM.toFixed(1)),
       enhancedAltitude: Number(s.elevationM.toFixed(1)),
       power: Math.max(0, Math.round(s.power)),
       cadence: Math.max(0, Math.min(254, Math.round(s.cadence))),
@@ -82,9 +102,10 @@ export function encodeRideToFit(ride: Ride): Uint8Array {
     avgPower: Math.round(ride.avgPowerW),
     maxPower: Math.round(ride.maxPowerW),
     avgCadence: Math.round(ride.avgCadenceRpm),
+    avgSpeed: Number(ride.avgSpeedMps.toFixed(3)),
     enhancedAvgSpeed: Number(ride.avgSpeedMps.toFixed(3)),
     sport: 'cycling',
-    subSport: 'indoorCycling',
+    subSport: 'virtualActivity',
   };
   if (ride.avgHrBpm != null && ride.avgHrBpm > 0) {
     lapMesg.avgHeartRate = Math.round(ride.avgHrBpm);
@@ -103,9 +124,10 @@ export function encodeRideToFit(ride: Ride): Uint8Array {
     avgPower: Math.round(ride.avgPowerW),
     maxPower: Math.round(ride.maxPowerW),
     avgCadence: Math.round(ride.avgCadenceRpm),
+    avgSpeed: Number(ride.avgSpeedMps.toFixed(3)),
     enhancedAvgSpeed: Number(ride.avgSpeedMps.toFixed(3)),
     sport: 'cycling',
-    subSport: 'indoorCycling',
+    subSport: 'virtualActivity',
     firstLapIndex: 0,
     numLaps: 1,
   };

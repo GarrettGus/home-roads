@@ -27,7 +27,7 @@ export interface BakeOptions {
   onProgress?: (p: BakeProgress) => void;
 }
 
-const BAKE_VERSION = 4;
+const BAKE_VERSION = 6;
 
 const OSM_PACK_MODULES = import.meta.glob('../data/osm-packs/*.json', { eager: true }) as Record<
   string,
@@ -452,13 +452,9 @@ function buildTerrainGrid(
       }
 
       const dist = Math.sqrt(bestDistSq);
+      // Road ribbon sits ~0.16 m above route elevation and uses polygon offset,
+      // so the mesh can meet the asphalt without a trench under streets and trees.
       let relY = nearestPt.ele - baseEle;
-
-      // Depress terrain bed slightly under & immediately beside the road (within 65 m) so coarse terrain triangles NEVER bulge above the asphalt ribbon
-      if (dist < 65) {
-        const roadClear = 1 - dist / 65;
-        relY -= 0.75 * roadClear;
-      }
 
       // Blend RELATIVE AWS Terrarium relief outside the 50 m road corridor
       if (terrariumSampler && dist > 50) {
@@ -504,6 +500,69 @@ export function sampleTerrainHeight(grid: BakedTerrainGrid, x: number, z: number
   const h11 = grid.heights[(r0 + 1) * grid.cols + c0 + 1];
 
   return h00 + (h10 - h00) * fx + (h01 + (h11 - h01) * fx - (h00 + (h10 - h00) * fx)) * fz;
+}
+
+/** True when a trunk, or a point a few meters around it, sits inside a water polygon. */
+export function pointOverlapsWater(
+  x: number,
+  z: number,
+  polygons: number[][],
+  padM = 3
+): boolean {
+  const samples: Array<[number, number]> = [
+    [0, 0],
+    [padM, 0],
+    [-padM, 0],
+    [0, padM],
+    [0, -padM],
+  ];
+  for (const poly of polygons) {
+    if (poly.length < 6) continue;
+    for (const [dx, dz] of samples) {
+      if (pointInPolygon(x + dx, z + dz, poly)) return true;
+    }
+  }
+  return false;
+}
+
+function cellsInsidePolygon(terrain: BakedTerrainGrid, polygon: number[]): number[] {
+  const inside: number[] = [];
+  const { minX, maxX, minZ, maxZ, cols, rows } = terrain;
+  for (let r = 0; r < rows; r++) {
+    const z = minZ + ((maxZ - minZ) * r) / Math.max(1, rows - 1);
+    for (let c = 0; c < cols; c++) {
+      const x = minX + ((maxX - minX) * c) / Math.max(1, cols - 1);
+      if (pointInPolygon(x, z, polygon)) inside.push(r * cols + c);
+    }
+  }
+  return inside;
+}
+
+/** Sheet elevation for a water polygon, from the upper-middle of the terrain it covers. */
+function waterSheetY(terrain: BakedTerrainGrid, polygon: number[]): number {
+  const inside = cellsInsidePolygon(terrain, polygon);
+  const sampled = inside.length
+    ? inside.map((i) => terrain.heights[i])
+    : Array.from({ length: polygon.length / 2 }, (_, i) =>
+        sampleTerrainHeight(terrain, polygon[i * 2], polygon[i * 2 + 1])
+      );
+  if (sampled.length === 0) return 0.2;
+  sampled.sort((a, b) => a - b);
+  const level = sampled[Math.min(sampled.length - 1, Math.floor(sampled.length * 0.65))];
+  return level + 0.08;
+}
+
+/**
+ * Drops terrain inside each water polygon so the satellite riverbed
+ * sits under the blue sheet instead of covering it. Streets are meshed first.
+ */
+function lowerWaterBeds(terrain: BakedTerrainGrid, polygons: number[][], sheetY: number[]): void {
+  polygons.forEach((polygon, idx) => {
+    const bed = (sheetY[idx] ?? 0) - 1.5;
+    for (const i of cellsInsidePolygon(terrain, polygon)) {
+      terrain.heights[i] = Math.min(terrain.heights[i], bed);
+    }
+  });
 }
 
 function getThemePalettes(theme: Route['theme']) {
@@ -704,6 +763,7 @@ export async function bakeWorldForRoute(
   const palette = getThemePalettes(route.theme);
   const buildings: BakedBuilding[] = [];
   const water: BakedWater[] = [];
+  const waterPolys: number[][] = [];
   const crossRoads: BakedCrossRoad[] = [];
   const landmarks: BakedLandmark[] = [];
   const trees: BakedTree[] = [];
@@ -775,18 +835,21 @@ export async function bakeWorldForRoute(
       const cz = sumZ / w.c.length;
       water.push({
         polygon: poly,
-        elevationY: Number((sampleTerrainHeight(terrain, cx, cz) - 0.65).toFixed(2)),
+        elevationY: Number(waterSheetY(terrain, poly).toFixed(2)),
         name: w.name || undefined,
       });
+      waterPolys.push(poly);
     }
 
     // Ensure Atlantic Ocean shoreline sits right off Manasquan Beachfront
     if (route.theme === 'coastal') {
+      const ocean = [120, -1400, 560, -1400, 560, 1600, 120, 1600];
       water.push({
-        polygon: [120, -1400, 560, -1400, 560, 1600, 120, 1600],
+        polygon: ocean,
         elevationY: -1.8,
         name: 'Atlantic Ocean',
       });
+      waterPolys.push(ocean);
     }
 
     // Real OSM Intersecting Cross-Streets & Bike Paths
@@ -809,10 +872,18 @@ export async function bakeWorldForRoute(
       crossRoads.push({ points: roadPts, width, kind: rd.hw, name: rd.name || undefined });
     }
 
+    const osmWaterCount = route.theme === 'coastal' ? water.length - 1 : water.length;
+    lowerWaterBeds(
+      terrain,
+      waterPolys.slice(0, osmWaterCount),
+      water.slice(0, osmWaterCount).map((w) => w.elevationY)
+    );
+
     // Real OSM Tagged Individual Trees
     for (const [lat, lon] of osmPack.trees) {
       const xz = latLonToLocalXZ(lat, lon, route.originLat, route.originLon);
       if (!nearRoute(xz.x, xz.z, 240) || !clearOfRoute(xz.x, xz.z, 6.5)) continue;
+      if (pointOverlapsWater(xz.x, xz.z, waterPolys)) continue;
       trees.push({
         x: Number(xz.x.toFixed(1)),
         y: Number(sampleTerrainHeight(terrain, xz.x, xz.z).toFixed(2)),
@@ -842,6 +913,7 @@ export async function bakeWorldForRoute(
         const tx = bMinX + rand() * (bMaxX - bMinX);
         const tz = bMinZ + rand() * (bMaxZ - bMinZ);
         if (!nearRoute(tx, tz, 280) || !clearOfRoute(tx, tz, 8)) continue;
+        if (pointOverlapsWater(tx, tz, waterPolys)) continue;
         if (!pointInPolygon(tx, tz, poly)) continue;
         trees.push({
           x: Number(tx.toFixed(1)),
@@ -898,7 +970,7 @@ export async function bakeWorldForRoute(
         const distOut = 13 + rand() * 90;
         const tx = p.x + rx * side * distOut;
         const tz = p.z + rz * side * distOut;
-        if (!clearOfRoute(tx, tz, 11)) continue;
+        if (!clearOfRoute(tx, tz, 11) || pointOverlapsWater(tx, tz, waterPolys)) continue;
         const ty = sampleTerrainHeight(terrain, tx, tz);
         if (ty < p.ele - baseEle - 4.5) continue;
         trees.push({

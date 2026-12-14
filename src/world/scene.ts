@@ -9,6 +9,7 @@ import {
   WorldBake,
 } from '../types';
 import { sampleRouteAtDistance } from '../engine/routeProcessor';
+import { buildRibbonSections } from './roadRibbon';
 
 interface BuildingChunk {
   mesh: THREE.Mesh;
@@ -39,6 +40,7 @@ export class HomeRoadsWorldRenderer {
   private waterUniforms: {
     uTime: { value: number };
     uDeepColor: { value: THREE.Color };
+    uShallowColor: { value: THREE.Color };
     uSkyColor: { value: THREE.Color };
     uSunDir: { value: THREE.Vector3 };
   };
@@ -128,8 +130,9 @@ export class HomeRoadsWorldRenderer {
 
     this.waterUniforms = {
       uTime: { value: 0 },
-      uDeepColor: { value: new THREE.Color(0x16445e) },
-      uSkyColor: { value: new THREE.Color(0x9bc4e2) },
+      uDeepColor: { value: new THREE.Color(0x1d7eae) },
+      uShallowColor: { value: new THREE.Color(0x8ed4ef) },
+      uSkyColor: { value: new THREE.Color(0xd5eef8) },
       uSunDir: { value: new THREE.Vector3(-0.6, 0.35, 0.5).normalize() },
     };
 
@@ -726,15 +729,12 @@ export class HomeRoadsWorldRenderer {
     const bridgeRailPos: number[] = [];
     const bridgeRailIndices: number[] = [];
 
-    for (let i = 0; i < pts.length; i++) {
-      const p = pts[i];
-      const prev = pts[Math.max(0, i - 1)];
-      const next = pts[Math.min(pts.length - 1, i + 1)];
-      const dx = next.x - prev.x;
-      const dz = next.z - prev.z;
-      const len = Math.hypot(dx, dz) || 1;
-      const rx = -dz / len;
-      const rz = dx / len;
+    const sections = buildRibbonSections(pts);
+    for (let i = 0; i < sections.length; i++) {
+      const section = sections[i];
+      const p = pts[section.pointIndex];
+      const rx = section.rx;
+      const rz = section.rz;
 
       const y = p.ele - this.baseEle + 0.16;
       positions.push(p.x - rx * roadHalfWidth, y, p.z - rz * roadHalfWidth);
@@ -743,6 +743,10 @@ export class HomeRoadsWorldRenderer {
       uvs.push(0, vCoord, 1, vCoord);
 
       if (i > 0) {
+        const prevSection = sections[i - 1];
+        const prev = pts[prevSection.pointIndex];
+        const prx = prevSection.rx;
+        const prz = prevSection.rz;
         const base = (i - 1) * 2;
         indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
 
@@ -752,8 +756,8 @@ export class HomeRoadsWorldRenderer {
         for (const side of [-1, 1]) {
           const cBase = curbPos.length / 3;
           curbPos.push(
-            prev.x + rx * side * roadHalfWidth, y0, prev.z + rz * side * roadHalfWidth,
-            prev.x + rx * side * curbOuter, y0 - 0.04, prev.z + rz * side * curbOuter,
+            prev.x + prx * side * roadHalfWidth, y0, prev.z + prz * side * roadHalfWidth,
+            prev.x + prx * side * curbOuter, y0 - 0.04, prev.z + prz * side * curbOuter,
             p.x + rx * side * roadHalfWidth, y1, p.z + rz * side * roadHalfWidth,
             p.x + rx * side * curbOuter, y1 - 0.04, p.z + rz * side * curbOuter
           );
@@ -765,14 +769,12 @@ export class HomeRoadsWorldRenderer {
           const by0 = prev.ele - this.baseEle;
           const by1 = p.ele - this.baseEle;
           for (const side of [-1, 1]) {
-            const ox = rx * side * (roadHalfWidth + 0.3);
-            const oz = rz * side * (roadHalfWidth + 0.3);
             const rBase = bridgeRailPos.length / 3;
             bridgeRailPos.push(
-              prev.x + ox, by0 - 0.8, prev.z + oz,
-              prev.x + ox, by0 + 1.25, prev.z + oz,
-              p.x + ox, by1 - 0.8, p.z + oz,
-              p.x + ox, by1 + 1.25, p.z + oz
+              prev.x + prx * side * (roadHalfWidth + 0.3), by0 - 0.8, prev.z + prz * side * (roadHalfWidth + 0.3),
+              prev.x + prx * side * (roadHalfWidth + 0.3), by0 + 1.25, prev.z + prz * side * (roadHalfWidth + 0.3),
+              p.x + rx * side * (roadHalfWidth + 0.3), by1 - 0.8, p.z + rz * side * (roadHalfWidth + 0.3),
+              p.x + rx * side * (roadHalfWidth + 0.3), by1 + 1.25, p.z + rz * side * (roadHalfWidth + 0.3)
             );
             bridgeRailIndices.push(rBase, rBase + 1, rBase + 2, rBase + 1, rBase + 3, rBase + 2);
           }
@@ -841,7 +843,11 @@ export class HomeRoadsWorldRenderer {
   private buildWaterPolygons(bake: WorldBake): void {
     const waterMat = new THREE.ShaderMaterial({
       transparent: true,
+      toneMapped: false,
+      fog: false,
       side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
       uniforms: this.waterUniforms,
       vertexShader: `
         varying vec3 vWorldPos;
@@ -853,25 +859,25 @@ export class HomeRoadsWorldRenderer {
       `,
       fragmentShader: `
         uniform float uTime;
-        uniform vec3 uDeepColor;
-        uniform vec3 uSkyColor;
-        uniform vec3 uSunDir;
         varying vec3 vWorldPos;
 
         void main() {
-          vec2 p = vWorldPos.xz * 0.14;
-          float w1 = sin(p.x * 1.4 + uTime * 1.6) * cos(p.y * 1.1 - uTime * 1.1);
-          float w2 = sin((p.x + p.y) * 2.4 - uTime * 2.2) * 0.5;
-          vec3 N = normalize(vec3((w1 + w2) * 0.08, 1.0, (w1 - w2) * 0.08));
+          vec2 p = vWorldPos.xz * 0.08;
+          float w1 = sin(p.x * 1.6 + uTime * 1.4) * cos(p.y * 1.2 - uTime * 0.9);
+          float w2 = sin((p.x + p.y) * 2.2 - uTime * 1.8);
+          float wave = w1 * 0.65 + w2 * 0.35;
+          vec3 deepColor = vec3(0.05, 0.38, 0.62);
+          vec3 shallowColor = vec3(0.62, 0.86, 0.96);
+          vec3 body = mix(deepColor, shallowColor, 0.48 + wave * 0.16);
+          vec3 N = normalize(vec3(w1 * 0.08, 1.0, w2 * 0.08));
           vec3 V = normalize(cameraPosition - vWorldPos);
-          float fresnel = pow(1.0 - max(0.0, dot(N, V)), 3.2);
-          vec3 col = mix(uDeepColor, uSkyColor, clamp(fresnel * 0.85 + 0.18, 0.0, 0.92));
-
-          vec3 H = normalize(normalize(uSunDir) + V);
-          float spec = pow(max(0.0, dot(N, H)), 64.0);
-          col += vec3(1.0, 0.95, 0.85) * spec * 0.85;
-
-          gl_FragColor = vec4(col, 0.88);
+          float fresnel = pow(1.0 - max(0.0, dot(N, V)), 2.2);
+          vec3 col = mix(body, vec3(0.82, 0.91, 0.97), clamp(fresnel, 0.0, 0.45));
+          vec3 sunDir = normalize(vec3(-0.45, 0.62, 0.4));
+          vec3 H = normalize(sunDir + V);
+          float spec = pow(max(0.0, dot(N, H)), 40.0);
+          col += vec3(1.0, 0.98, 0.92) * spec * 0.75;
+          gl_FragColor = vec4(col, 0.96);
         }
       `,
     });
@@ -889,8 +895,61 @@ export class HomeRoadsWorldRenderer {
       geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
       geom.setIndex(tris);
       geom.computeVertexNormals();
-      this.worldGroup.add(new THREE.Mesh(geom, waterMat));
+      const mesh = new THREE.Mesh(geom, waterMat);
+      mesh.renderOrder = 2;
+      this.worldGroup.add(mesh);
     }
+
+    this.addBridgeWater(this.currentRoute, waterMat);
+  }
+
+  /**
+   * OSM packs often store only small ponds, so a river the route crosses
+   * shows up as dark satellite. Lay a wide sheet under each bridge span.
+   */
+  private addBridgeWater(route: Route | null, material: THREE.Material): void {
+    if (!route) return;
+    const pts = route.points;
+    const halfWidth = 150;
+
+    const flush = (from: number, to: number) => {
+      if (to - from < 1) return;
+      const slice = pts.slice(from, to + 1);
+      const sections = buildRibbonSections(slice);
+      const positions: number[] = [];
+      const indices: number[] = [];
+      for (let i = 0; i < sections.length; i++) {
+        const section = sections[i];
+        const p = slice[section.pointIndex];
+        const y = p.ele - this.baseEle - 2.2;
+        positions.push(
+          p.x - section.rx * halfWidth, y, p.z - section.rz * halfWidth,
+          p.x + section.rx * halfWidth, y, p.z + section.rz * halfWidth
+        );
+        if (i > 0) {
+          const base = (i - 1) * 2;
+          indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+        }
+      }
+      if (indices.length === 0) return;
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geom.setIndex(indices);
+      const mesh = new THREE.Mesh(geom, material);
+      mesh.renderOrder = 2;
+      this.worldGroup.add(mesh);
+    };
+
+    let start = -1;
+    for (let i = 0; i < pts.length; i++) {
+      if (pts[i].isBridge) {
+        if (start < 0) start = i;
+      } else if (start >= 0) {
+        flush(Math.max(0, start - 1), Math.min(pts.length - 1, i));
+        start = -1;
+      }
+    }
+    if (start >= 0) flush(Math.max(0, start - 1), pts.length - 1);
   }
 
   /**
@@ -1394,7 +1453,8 @@ export class HomeRoadsWorldRenderer {
 
     this.waterUniforms.uSkyColor.value.setHex(horHex);
     this.waterUniforms.uSunDir.value.copy(this.skyUniforms.uSunDir.value);
-    this.waterUniforms.uDeepColor.value.setHex(this.timeOfDay === 'night' ? 0x0a1c29 : 0x174a66);
+    this.waterUniforms.uDeepColor.value.setHex(this.timeOfDay === 'night' ? 0x1a5678 : 0x2188b8);
+    this.waterUniforms.uShallowColor.value.setHex(this.timeOfDay === 'night' ? 0x2f7ea3 : 0x9ad7f0);
 
     this.scene.fog = new THREE.FogExp2(fogHex, isSnow ? 0.0022 : 0.00095);
     this.sunLight.color.setHex(p.sun);

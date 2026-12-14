@@ -7,6 +7,8 @@ export const DRIVETRAIN_EFFICIENCY = 0.975;
 export const MPS_TO_MPH = 2.2369362921;
 export const MPS_TO_KPH = 3.6;
 export const MAX_COAST_SPEED_MPS = 20.12; // ~45 mph descent cap
+/** Road pace the read-only grade cue tries to hold (~16 mph). */
+export const CUE_TARGET_SPEED_MPS = 7.15;
 
 export interface PhysicsParams {
   totalMassKg: number;
@@ -133,18 +135,14 @@ export function stepPhysics(
   const effGrade = gradeFrac * ((params.difficultyPct ?? 100) / 100);
   const theta = Math.atan(effGrade);
 
-  // Stale bridge data -> auto-pause
-  if (stale) {
-    return {
-      speedMps: 0,
-      distanceM: state.distanceM,
-      paused: true,
-    };
-  }
+  // A dropped sensor is "no pedaling", not an emergency stop. Coast with the
+  // current speed and let drag, rolling resistance, and grade bleed it off.
+  const pedalPower = stale ? 0 : powerW;
+  const pedalCadence = stale ? 0 : cadenceRpm;
 
   // Auto-pause at 0 cadence & 0 power when essentially stopped on non-descent
   const isDescending = effGrade < -0.008;
-  if (cadenceRpm <= 0 && powerW <= 0 && state.speedMps < 0.25 && !isDescending) {
+  if (pedalCadence <= 0 && pedalPower <= 0 && state.speedMps < 0.25 && !isDescending) {
     return {
       speedMps: 0,
       distanceM: state.distanceM,
@@ -158,7 +156,7 @@ export function stepPhysics(
   let v = state.speedMps;
   let dist = state.distanceM;
   const m = params.totalMassKg;
-  const pEff = eta * Math.max(0, powerW);
+  const pEff = eta * Math.max(0, pedalPower);
 
   for (let i = 0; i < steps; i++) {
     const fAero = 0.5 * rho * params.cda * v * v;
@@ -174,7 +172,7 @@ export function stepPhysics(
     dist += v * h;
   }
 
-  const paused = v < 0.08 && powerW <= 0 && cadenceRpm <= 0;
+  const paused = v < 0.08 && pedalPower <= 0 && pedalCadence <= 0;
   return {
     speedMps: paused ? 0 : v,
     distanceM: dist,
@@ -183,48 +181,58 @@ export function stepPhysics(
 }
 
 /**
- * Generates an honest read-only shift cue from the route grade, rider FTP, and learned resistance map.
+ * Read-only shift cue: watts to hold ~16 mph on this grade, from the same
+ * steady-state model as the ride. The learned Peloton table is advice only.
+ * ftpW only changes the headline when that pace sits above threshold.
  */
 export function computeGradeCue(
   gradePct: number,
   ftpW: number,
   cadenceRpm: number,
-  difficultyPct: number,
+  params: PhysicsParams,
   lookup: LearnedResistanceLookup | null
 ): GradeCue {
-  const effGrade = gradePct * (difficultyPct / 100);
-  const safeFtp = Math.max(80, ftpW);
+  const difficultyPct = params.difficultyPct ?? 100;
+  const effGradePct = gradePct * (difficultyPct / 100);
+  const steadyW = wattsForSteadySpeed(CUE_TARGET_SPEED_MPS, gradePct / 100, params);
   const refCadence = cadenceRpm > 40 ? Math.round(cadenceRpm / 5) * 5 : 85;
+  const paceMph = Math.round(CUE_TARGET_SPEED_MPS * MPS_TO_MPH);
 
   let action: GradeCue['action'] = 'hold';
-  let headline = 'Hold steady cadence';
-  let minPct = 0.65;
-  let maxPct = 0.78;
+  let headline = `Hold about ${paceMph} mph`;
+  let targetMinW: number;
+  let targetMaxW: number;
 
-  if (effGrade >= 6.0) {
-    action = 'add';
-    headline = 'Steep climb — add resistance';
-    minPct = 0.92;
-    maxPct = 1.08;
-  } else if (effGrade >= 3.0) {
-    action = 'add';
-    headline = 'Climb — add resistance';
-    minPct = 0.82;
-    maxPct = 0.95;
-  } else if (effGrade >= 1.5) {
-    action = 'add';
-    headline = 'False flat — add slight resistance';
-    minPct = 0.72;
-    maxPct = 0.84;
-  } else if (effGrade <= -2.0) {
+  if (effGradePct <= -2) {
     action = 'ease';
     headline = 'Descent — ease off or spin easy';
-    minPct = 0.40;
-    maxPct = 0.58;
+    if (steadyW < 25) {
+      targetMinW = 0;
+      targetMaxW = 40;
+    } else {
+      targetMinW = Math.round((steadyW * 0.92) / 5) * 5;
+      targetMaxW = Math.max(targetMinW + 5, Math.round((steadyW * 1.08) / 5) * 5);
+    }
+  } else {
+    targetMinW = Math.max(0, Math.round((steadyW * 0.92) / 5) * 5);
+    targetMaxW = Math.max(targetMinW + 5, Math.round((steadyW * 1.08) / 5) * 5);
+    const aboveFtp = ftpW > 0 && steadyW > ftpW;
+    if (effGradePct >= 6) {
+      action = 'add';
+      headline = aboveFtp
+        ? `Steep climb — above FTP to hold ${paceMph} mph`
+        : `Steep climb — power to hold ${paceMph} mph`;
+    } else if (effGradePct >= 3) {
+      action = 'add';
+      headline = aboveFtp
+        ? `Climb — above FTP to hold ${paceMph} mph`
+        : `Climb — power to hold ${paceMph} mph`;
+    } else if (effGradePct >= 1.5) {
+      action = 'add';
+      headline = `False flat — power to hold ${paceMph} mph`;
+    }
   }
 
-  const targetMinW = Math.round((safeFtp * minPct) / 5) * 5;
-  const targetMaxW = Math.round((safeFtp * maxPct) / 5) * 5;
   const midTargetW = Math.round((targetMinW + targetMaxW) / 2);
 
   let learnedAdvice: string | null = null;
