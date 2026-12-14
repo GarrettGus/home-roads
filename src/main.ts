@@ -168,7 +168,7 @@ class HomeRoadsApp {
     // Pre-bake Saint Anthony Commute with real OSM + Esri Satellite + AWS Terrarium on first visit
     const defaultRoute = this.routes.find((r) => r.id === this.selectedRouteId);
     const existingDefaultBake = defaultRoute ? this.bakes.get(defaultRoute.id) : undefined;
-    if (defaultRoute && (!existingDefaultBake || existingDefaultBake.bakeVersion < 4)) {
+    if (defaultRoute && (!existingDefaultBake || existingDefaultBake.bakeVersion < 5)) {
       const bake = await bakeWorldForRoute(defaultRoute, { mode: 'curated-offline' });
       await localStore.saveBake(bake);
       this.bakes.set(defaultRoute.id, bake);
@@ -204,7 +204,7 @@ class HomeRoadsApp {
 
   private async ensureBaked(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles' = 'curated-offline', pmtilesFile?: File): Promise<WorldBake> {
     const existing = this.bakes.get(route.id);
-    if (mode === 'curated-offline' && existing && existing.bakeVersion >= 4) {
+    if (mode === 'curated-offline' && existing && existing.bakeVersion >= 5) {
       return existing;
     }
     this.bakingProgress = { stage: 'Starting real OSM + Satellite world bake…', pct: 5 };

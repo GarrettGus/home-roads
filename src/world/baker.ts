@@ -27,7 +27,7 @@ export interface BakeOptions {
   onProgress?: (p: BakeProgress) => void;
 }
 
-const BAKE_VERSION = 4;
+const BAKE_VERSION = 5;
 
 const OSM_PACK_MODULES = import.meta.glob('../data/osm-packs/*.json', { eager: true }) as Record<
   string,
@@ -255,22 +255,27 @@ async function loadPrebakedOsmPack(routeId: string): Promise<PrebakedOsmPack | n
 }
 
 /**
- * Queries live OpenStreetMap Overpass API for custom GPX / FIT / drawn routes.
+ * Queries live OpenStreetMap Overpass API along the actual route polyline (`around:160`)
+ * so custom GPX / FIT / drawn routes get real buildings evenly from start to finish.
  */
 async function fetchLiveOverpassPack(
-  routeId: string,
+  route: Route,
   bbox: { south: number; west: number; north: number; east: number }
 ): Promise<PrebakedOsmPack | null> {
   const latSpan = bbox.north - bbox.south;
   const lonSpan = bbox.east - bbox.west;
-  if (latSpan > 0.09 || lonSpan > 0.12) return null;
+  if (latSpan > 0.14 || lonSpan > 0.18) return null;
 
+  // Subsample route polyline to ~24 waypoints for polite `around:` query
+  const stride = Math.max(1, Math.floor(route.points.length / 24));
+  const samplePts = route.points.filter((_, idx) => idx % stride === 0 || idx === route.points.length - 1);
+  const coordStr = samplePts.map((p) => `${p.lat.toFixed(5)},${p.lon.toFixed(5)}`).join(',');
   const b = `${bbox.south.toFixed(5)},${bbox.west.toFixed(5)},${bbox.north.toFixed(5)},${bbox.east.toFixed(5)}`;
-  const query = `[out:json][timeout:12];(way["building"](${b});way["natural"="water"](${b});way["waterway"="riverbank"](${b});way["natural"="wood"](${b});way["leisure"="park"](${b});way["highway"~"^(primary|secondary|tertiary|residential|cycleway)$"](${b}););out body geom qt 1500;`;
+  const query = `[out:json][timeout:14];(way["building"](around:160,${coordStr});way["natural"="water"](${b});way["waterway"="riverbank"](${b});way["natural"="wood"](around:200,${coordStr});way["leisure"="park"](around:200,${coordStr});way["highway"~"^(primary|secondary|tertiary|residential|cycleway)$"](around:120,${coordStr}););out body geom qt 1500;`;
 
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 9500);
+    const timer = setTimeout(() => ctrl.abort(), 11000);
     const resp = await fetch('https://overpass-api.de/api/interpreter', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -294,7 +299,7 @@ async function fetchLiveOverpassPack(
       const coords: Array<[number, number]> = el.geometry.map(
         (g: { lat: number; lon: number }) => [g.lat, g.lon]
       );
-      if (tags.building && coords.length >= 3 && buildings.length < 750) {
+      if (tags.building && coords.length >= 3 && buildings.length < 950) {
         let h = parseFloat(String(tags.height || ''));
         if (!Number.isFinite(h) || h <= 2) {
           const lv = parseFloat(String(tags['building:levels'] || ''));
@@ -313,7 +318,7 @@ async function fetchLiveOverpassPack(
         water.push({ c: coords, name: tags.name || null });
       } else if ((tags.natural === 'wood' || tags.leisure === 'park') && coords.length >= 3) {
         woods.push({ c: coords, name: tags.name || null });
-      } else if (tags.highway && roads.length < 240) {
+      } else if (tags.highway && roads.length < 280) {
         roads.push({ c: coords, hw: String(tags.highway), name: tags.name || null, bridge: tags.bridge === 'yes' });
       }
       if (tags.name && (tags.bridge === 'yes' || tags.leisure === 'park' || tags.tourism) && landmarks.length < 20) {
@@ -323,9 +328,9 @@ async function fetchLiveOverpassPack(
     }
 
     return {
-      routeId,
+      routeId: route.id,
       fetchedAt: new Date().toISOString(),
-      source: 'OpenStreetMap Live Overpass API (ODbL 1.0)',
+      source: 'OpenStreetMap Live Overpass Corridor API (ODbL 1.0)',
       buildings,
       water,
       woods,
@@ -682,7 +687,7 @@ export async function bakeWorldForRoute(
     // Try instant prebaked real OSM corridor pack first (100% real Overpass data!)
     osmPack = await loadPrebakedOsmPack(route.id);
     if (!osmPack || options.mode === 'live-osm') {
-      const live = await fetchLiveOverpassPack(route.id, bbox);
+      const live = await fetchLiveOverpassPack(route, bbox);
       if (live && (live.buildings.length > 0 || live.roads.length > 0 || live.water.length > 0)) {
         osmPack = live;
         effectiveMode = 'live-osm';
