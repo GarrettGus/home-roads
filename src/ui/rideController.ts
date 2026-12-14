@@ -87,6 +87,7 @@ export class RideController {
   private ftpTestPowerSamples: number[] = [];
   private lastCheckpointSec = 0;
   private hudRenderAccum = 0;
+  private sparkKey = '';
 
   private onFinishCb: ((res: RideFinishResult) => void) | null = null;
   private onExitFlyThroughCb: (() => void) | null = null;
@@ -202,6 +203,7 @@ export class RideController {
     }
     this.lastCheckpointSec = this.elapsedActiveSec;
     this.hudRenderAccum = 1;
+    this.sparkKey = '';
 
     this.ble.setSimLthr(this.profile.lthrBpm);
 
@@ -880,7 +882,12 @@ export class RideController {
     const sparkSlot = this.hudEl.querySelector('#hud-spark-slot');
     if (sparkSlot) {
       const ghostProg = ghostDist != null ? ghostDist / Math.max(1, this.route.lengthM) : null;
-      sparkSlot.innerHTML = buildElevationSparklineSvg(this.route, pos.progress, ghostProg);
+      // Rebuild the SVG only when a marker moves a visible step (1/320 of the width).
+      const key = `${Math.round(pos.progress * 320)}:${ghostProg == null ? '-' : Math.round(ghostProg * 320)}`;
+      if (key !== this.sparkKey || !sparkSlot.firstChild) {
+        this.sparkKey = key;
+        sparkSlot.innerHTML = buildElevationSparklineSvg(this.route, pos.progress, ghostProg);
+      }
     }
 
     // Structured workout ERG-like target bar

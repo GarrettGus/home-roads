@@ -32,6 +32,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   difficultyPct: 100,
 };
 
+/** Each ride stores at most 600, so this keeps roughly the last 8 rides: plenty for the table, quick to load at start. */
+export const MAX_RESISTANCE_SAMPLES = 5000;
+
 const ACTIVE_RIDE_CHECKPOINT_KEY = 'home-roads-active-ride-v1';
 
 export interface ActiveRideCheckpoint {
@@ -43,6 +46,16 @@ export interface ActiveRideCheckpoint {
   distanceM: number;
   samples: Ride['samples'];
   savedAt: number;
+}
+
+function sameGeometry(a: Route, b: Route): boolean {
+  return JSON.stringify(a.points) === JSON.stringify(b.points);
+}
+
+function presetRouteUnchanged(stored: Route, preset: Route): boolean {
+  const { createdAt: _a, ...s } = stored;
+  const { createdAt: _b, ...p } = preset;
+  return JSON.stringify(s) === JSON.stringify(p);
 }
 
 class LocalStore {
@@ -130,18 +143,28 @@ class LocalStore {
       }
     }
 
-    const existingRoutes = await this.getAll<Route>(STORES.routes);
-    if (existingRoutes.length === 0) {
-      for (const r of buildPresetRoutes()) {
-        await this.put(STORES.routes, r);
+    // Built-in routes and workouts are app data, not user data: sync them on every
+    // start so new or corrected presets reach existing installs, not only fresh ones.
+    const storedRoutes = new Map(
+      (await this.getAll<Route>(STORES.routes)).map((r) => [r.id, r] as const)
+    );
+    for (const preset of buildPresetRoutes()) {
+      const stored = storedRoutes.get(preset.id);
+      if (stored && presetRouteUnchanged(stored, preset)) continue;
+      if (stored && !sameGeometry(stored, preset)) {
+        // The cached world was built around the old line.
+        await this.del(STORES.bakes, preset.id);
       }
+      await this.put(STORES.routes, { ...preset, createdAt: stored?.createdAt ?? preset.createdAt });
     }
 
-    const existingWorkouts = await this.getAll<Workout>(STORES.workouts);
-    if (existingWorkouts.length === 0) {
-      for (const w of DEFAULT_WORKOUTS) {
-        await this.put(STORES.workouts, w);
-      }
+    const storedWorkouts = new Map(
+      (await this.getAll<Workout>(STORES.workouts)).map((w) => [w.id, w] as const)
+    );
+    for (const w of DEFAULT_WORKOUTS) {
+      const stored = storedWorkouts.get(w.id);
+      if (stored && JSON.stringify(stored) === JSON.stringify(w)) continue;
+      await this.put(STORES.workouts, w);
     }
   }
 
@@ -204,7 +227,7 @@ class LocalStore {
     return this.del(STORES.workouts, id);
   }
 
-  // Learned resistance samples (capped cleanly)
+  // Learned resistance samples, capped at MAX_RESISTANCE_SAMPLES (oldest dropped first)
   async getResistanceSamples(): Promise<ResistanceSample[]> {
     return this.getAll<ResistanceSample>(STORES.resistance);
   }
@@ -217,6 +240,20 @@ class LocalStore {
       for (const s of samples) {
         store.add(s);
       }
+      // Keys are auto-incremented, so key order is age order.
+      const countReq = store.count();
+      countReq.onsuccess = () => {
+        let excess = countReq.result - MAX_RESISTANCE_SAMPLES;
+        if (excess <= 0) return;
+        const cursorReq = store.openCursor();
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (!cursor || excess <= 0) return;
+          cursor.delete();
+          excess--;
+          cursor.continue();
+        };
+      };
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

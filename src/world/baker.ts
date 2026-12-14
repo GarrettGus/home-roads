@@ -30,9 +30,11 @@ export interface BakeOptions {
 // 6 rebuilds main's corridor-coverage bake (5) and applies the terrain and water fixes.
 export const BAKE_VERSION = 6;
 
-const OSM_PACK_MODULES = import.meta.glob('../data/osm-packs/*.json', { eager: true }) as Record<
+// Loaded on demand: the five packs are ~1.2 MB, about half the app bundle when
+// eager. A baked world is kept in IndexedDB, so a route opened once works offline.
+const OSM_PACK_LOADERS = import.meta.glob('../data/osm-packs/*.json') as Record<
   string,
-  { default?: PrebakedOsmPack } | PrebakedOsmPack
+  () => Promise<{ default?: PrebakedOsmPack } | PrebakedOsmPack>
 >;
 
 interface PrebakedOsmPack {
@@ -248,8 +250,14 @@ async function stitchSatelliteTexture(
  */
 async function loadPrebakedOsmPack(routeId: string): Promise<PrebakedOsmPack | null> {
   const key = `../data/osm-packs/${routeId}.json`;
-  const mod = OSM_PACK_MODULES[key];
-  if (!mod) return null;
+  const loader = OSM_PACK_LOADERS[key];
+  if (!loader) return null;
+  let mod: { default?: PrebakedOsmPack } | PrebakedOsmPack;
+  try {
+    mod = await loader();
+  } catch {
+    return null; // offline before this pack was ever fetched: bake without it
+  }
   const pack = 'default' in mod && mod.default ? mod.default : (mod as PrebakedOsmPack);
   if (!pack || !Array.isArray(pack.buildings)) return null;
   return pack;
@@ -746,6 +754,9 @@ export async function bakeWorldForRoute(
   } else {
     // Try instant prebaked real OSM corridor pack first (100% real Overpass data!)
     osmPack = await loadPrebakedOsmPack(route.id);
+    // Report where the geometry actually came from: the bundled pack unless a
+    // live Overpass fetch replaced it.
+    effectiveMode = 'curated-offline';
     if (!osmPack || options.mode === 'live-osm') {
       const live = await fetchLiveOverpassPack(route, bbox);
       if (live && (live.buildings.length > 0 || live.roads.length > 0 || live.water.length > 0)) {
@@ -754,7 +765,6 @@ export async function bakeWorldForRoute(
       }
     }
     if (osmPack) {
-      effectiveMode = 'live-osm';
       sources.push({
         name: osmPack.source || 'OpenStreetMap Overpass API',
         license: 'ODbL 1.0',

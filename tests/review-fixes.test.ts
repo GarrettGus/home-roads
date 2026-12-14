@@ -162,3 +162,33 @@ describe('Bluetooth bridge telemetry after the pedals or the link stop', () => {
     }
   });
 });
+
+describe('Ghost rider source', () => {
+  it('only replays rides on this route, skips demo rides, and picks an adult for Dad', async () => {
+    const { pickGhostRide } = await import('../src/engine/ghost');
+    const sample = { t: 0, power: 0, cadence: 0, hr: null, resistance: null, speedMps: 0, distanceM: 0, lat: 0, lon: 0, elevationM: 0, gradePct: 0 };
+    const mk = (id: string, profileId: string, routeId: string): Ride => ({
+      ...rideAt(day(2026, 12, 1)),
+      id,
+      profileId,
+      routeId,
+      samples: [sample],
+    });
+    const profiles = [
+      { id: 'dad', kidMode: false },
+      { id: 'kid', kidMode: true },
+    ] as Profile[];
+    // Newest first, as the store returns them.
+    const rides = [
+      mk('demo-1-0', 'dad', 'loop'),
+      mk('kid-loop', 'kid', 'loop'),
+      mk('dad-commute', 'dad', 'commute'),
+      mk('dad-loop', 'dad', 'loop'),
+    ];
+    expect(pickGhostRide(rides, profiles, 'loop', 'kid', 'dad-handicap')?.id).toBe('dad-loop');
+    expect(pickGhostRide(rides, profiles, 'loop', 'kid', 'last-ride')?.id).toBe('kid-loop');
+    expect(pickGhostRide(rides, profiles, 'loop', 'dad', 'last-ride')?.id).toBe('dad-loop');
+    // No adult ride on this route: steady pacer, not Dad's ride from another route.
+    expect(pickGhostRide(rides, profiles, 'lake', 'kid', 'dad-handicap')).toBeNull();
+  });
+});
