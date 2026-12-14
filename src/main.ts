@@ -16,7 +16,9 @@ import {
 import { ActiveRideCheckpoint, DEFAULT_SETTINGS, localStore } from './storage/db';
 import { BluetoothManager } from './ble/bluetooth';
 import { LearnedResistanceMap } from './engine/resistanceMap';
-import { bakeWorldForRoute, BakeProgress } from './world/baker';
+import { BAKE_VERSION, bakeWorldForRoute, BakeProgress } from './world/baker';
+import { parseCustomWorkoutSteps } from './engine/workoutSteps';
+import { pickGhostRide } from './engine/ghost';
 import {
   encodeRideToFit,
   encodeRideToGpx,
@@ -73,6 +75,7 @@ class HomeRoadsApp {
   };
 
   private bakingProgress: BakeProgress | null = null;
+  private bakesInFlight = new Map<string, Promise<WorldBake>>();
   private pendingCheckpoint: ActiveRideCheckpoint | null = null;
   private lastRideFinish: RideFinishResult | null = null;
   private showCreditsModal = false;
@@ -86,12 +89,31 @@ class HomeRoadsApp {
   constructor(root: HTMLElement) {
     this.root = root;
     this.registerServiceWorker();
-    void this.boot();
+    this.boot().catch((err) => this.renderBootError(err));
+  }
+
+  /** Without this, a failed start (e.g. storage blocked in private browsing) is a blank page. */
+  private renderBootError(err: unknown): void {
+    console.error('Home Roads failed to start', err);
+    const message = err instanceof Error ? err.message : String(err);
+    this.root.innerHTML = `
+      <div class="app-shell">
+        <div class="callout" style="max-width:640px;margin:48px auto;">
+          <h2 style="margin-top:0;">Home Roads couldn't start</h2>
+          <p>It keeps profiles, routes and rides in this browser's local storage (IndexedDB), and opening it failed:</p>
+          <p class="mono">${escapeHtml(message)}</p>
+          <p class="muted">Private or incognito windows, or site-data settings that block storage, often cause this. Try a normal window, then reload.</p>
+          <button class="btn btn-primary" id="boot-retry-btn">Reload</button>
+        </div>
+      </div>
+    `;
+    this.root.querySelector('#boot-retry-btn')?.addEventListener('click', () => location.reload());
   }
 
   private registerServiceWorker(): void {
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      // BASE_URL keeps the worker inside the app's scope on GitHub Pages (/home-roads/).
+      navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {});
     }
   }
 
@@ -150,6 +172,11 @@ class HomeRoadsApp {
         this.showCreditsModal = true;
         this.renderModal();
       },
+      onSaveError: (err) => {
+        this.pendingCheckpoint = localStore.loadActiveRideCheckpoint();
+        this.render();
+        this.toast(`Could not save the ride (${err.message}). It is kept as an interrupted ride: resume it to try again.`);
+      },
     });
 
     this.ble.subscribe((tel) => {
@@ -166,16 +193,13 @@ class HomeRoadsApp {
       }
     }, 500);
 
-    // Pre-bake Saint Anthony Commute with real OSM + Esri Satellite + AWS Terrarium on first visit
-    const defaultRoute = this.routes.find((r) => r.id === this.selectedRouteId);
-    const existingDefaultBake = defaultRoute ? this.bakes.get(defaultRoute.id) : undefined;
-    if (defaultRoute && (!existingDefaultBake || existingDefaultBake.bakeVersion < 6)) {
-      const bake = await bakeWorldForRoute(defaultRoute, { mode: 'curated-offline' });
-      await localStore.saveBake(bake);
-      this.bakes.set(defaultRoute.id, bake);
-    }
-
     this.render();
+
+    // Pre-bake the default route (real OSM + Esri Satellite + AWS Terrarium) in the
+    // background, so the first visit shows the app instead of a blank page while
+    // tiles download. A ride started meanwhile waits for this same bake.
+    const defaultRoute = this.routes.find((r) => r.id === this.selectedRouteId);
+    if (defaultRoute) this.bakeInBackground(defaultRoute, 'curated-offline');
   }
 
   private get activeProfile(): Profile {
@@ -203,33 +227,61 @@ class HomeRoadsApp {
     }, 3600);
   }
 
-  private async ensureBaked(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles' = 'curated-offline', pmtilesFile?: File): Promise<WorldBake> {
+  private ensureBaked(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles' = 'curated-offline', pmtilesFile?: File): Promise<WorldBake> {
     const existing = this.bakes.get(route.id);
-    if (mode === 'curated-offline' && existing && existing.bakeVersion >= 6) {
-      return existing;
+    if (mode === 'curated-offline' && existing && existing.bakeVersion >= BAKE_VERSION) {
+      return Promise.resolve(existing);
     }
+    // A ride or preview started while the same world is still baking waits for
+    // that bake instead of starting a second one.
+    const key = `${route.id}:${mode}`;
+    const inFlight = this.bakesInFlight.get(key);
+    if (inFlight) return inFlight;
+    const job = this.runBake(route, mode, pmtilesFile).finally(() => this.bakesInFlight.delete(key));
+    this.bakesInFlight.set(key, job);
+    return job;
+  }
+
+  private async runBake(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles', pmtilesFile?: File): Promise<WorldBake> {
     this.bakingProgress = { stage: 'Starting real OSM + Satellite world bake…', pct: 5 };
     this.render();
 
-    const bake = await bakeWorldForRoute(route, {
-      mode,
-      pmtilesFile,
-      onProgress: (p) => {
-        this.bakingProgress = p;
-        const bar = document.querySelector('#bake-progress-fill') as HTMLElement | null;
-        const lbl = document.querySelector('#bake-progress-label');
-        if (bar) bar.style.width = `${p.pct}%`;
-        if (lbl) lbl.textContent = `${p.stage} (${p.pct}%)`;
-      },
-    });
-
-    await localStore.saveBake(bake);
-    this.bakes.set(route.id, bake);
+    let bake: WorldBake;
+    try {
+      bake = await bakeWorldForRoute(route, {
+        mode,
+        pmtilesFile,
+        onProgress: (p) => {
+          this.bakingProgress = p;
+          const bar = document.querySelector('#bake-progress-fill') as HTMLElement | null;
+          const lbl = document.querySelector('#bake-progress-label');
+          if (bar) bar.style.width = `${p.pct}%`;
+          if (lbl) lbl.textContent = `${p.stage} (${p.pct}%)`;
+        },
+      });
+      this.bakes.set(route.id, bake);
+      try {
+        await localStore.saveBake(bake);
+      } catch (err) {
+        // Usually storage quota: the world still works for this session.
+        console.warn('Could not cache world bake', err);
+      }
+    } catch (err) {
+      this.bakingProgress = null;
+      this.toast(`Could not build the 3D world for "${route.name}": ${(err as Error).message}`);
+      this.render();
+      throw err;
+    }
     this.bakingProgress = null;
     const satTag = bake.realOsmCount?.hasSatellite ? ' + Esri Satellite' : '';
     this.toast(`Baked "${route.name}" (${bake.buildings.length} real OSM buildings, ${bake.crossRoads?.length ?? 0} streets${satTag})`);
     this.render();
     return bake;
+  }
+
+  /** For buttons that only start a bake: runBake already reports a failure. */
+  private bakeInBackground(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles', pmtilesFile?: File): void {
+    this.ensureBaked(route, mode, pmtilesFile).catch(() => {});
   }
 
   private async launchRide(resume?: ActiveRideCheckpoint): Promise<void> {
@@ -249,23 +301,17 @@ class HomeRoadsApp {
       this.toast('Started built-in Peloton Bridge Simulator (pair real BLE bridge anytime in Pre-Ride).');
     }
 
-    const bake = await this.ensureBaked(route, 'curated-offline');
-
-    // Pick ghost source ride if enabled
-    let ghostSourceRide: Ride | null = null;
-    if (this.ghostConfig.enabled) {
-      if (this.ghostConfig.source === 'dad-handicap') {
-        ghostSourceRide =
-          this.rides.find((r) => r.profileId === 'garrett' && r.routeId === route.id) ||
-          this.rides.find((r) => r.profileId === 'garrett') ||
-          null;
-      } else {
-        ghostSourceRide =
-          this.rides.find((r) => r.profileId === profile.id && r.routeId === route.id) ||
-          this.rides.find((r) => r.routeId === route.id) ||
-          null;
-      }
+    let bake: WorldBake;
+    try {
+      bake = await this.ensureBaked(route, 'curated-offline');
+    } catch {
+      return; // runBake already told the rider
     }
+
+    // Pick ghost source ride if enabled (null: steady pacer)
+    const ghostSourceRide = this.ghostConfig.enabled
+      ? pickGhostRide(this.rides, this.profiles, route.id, profile.id, this.ghostConfig.source)
+      : null;
 
     this.rideController.startRide({
       profile,
@@ -410,7 +456,7 @@ class HomeRoadsApp {
               </div>
               <div class="btn-row">
                 ${r.kidFriendly ? '<span class="badge badge-sky">Kid Friendly</span>' : ''}
-                ${bake ? `<span class="badge badge-sage">Cached · ${bake.mode === 'live-osm' ? 'Live OSM' : bake.mode === 'pmtiles' ? 'PMTiles' : 'Ready'}</span>` : '<span class="badge">Not Baked</span>'}
+                ${bake ? `<span class="badge badge-sage">Cached · ${bake.mode === 'live-osm' ? 'Live OSM' : bake.mode === 'pmtiles' ? 'PMTiles' : 'OSM pack'}</span>` : '<span class="badge">Not Baked</span>'}
               </div>
             </div>
             <div class="muted">${escapeHtml(r.description)}</div>
@@ -1097,21 +1143,22 @@ class HomeRoadsApp {
 
       shell.querySelector('#bake-offline-btn')?.addEventListener('click', () => {
         this.bakes.delete(this.selectedRoute.id);
-        void this.ensureBaked(this.selectedRoute, 'curated-offline');
+        this.bakeInBackground(this.selectedRoute, 'curated-offline');
       });
 
       shell.querySelector('#bake-live-btn')?.addEventListener('click', () => {
-        void this.ensureBaked(this.selectedRoute, 'live-osm');
+        this.bakeInBackground(this.selectedRoute, 'live-osm');
       });
 
       shell.querySelector('#pmtiles-file-input')?.addEventListener('change', (e) => {
         const file = (e.target as HTMLInputElement).files?.[0];
-        if (file) void this.ensureBaked(this.selectedRoute, 'pmtiles', file);
+        if (file) this.bakeInBackground(this.selectedRoute, 'pmtiles', file);
       });
 
       shell.querySelector('#preview-selected-btn')?.addEventListener('click', async () => {
-        const bake = await this.ensureBaked(this.selectedRoute, 'curated-offline');
-        this.rideController.startPreviewFlyThrough(this.selectedRoute, bake, this.settings);
+        const route = this.selectedRoute;
+        const bake = await this.ensureBaked(route, 'curated-offline').catch(() => null);
+        if (bake) this.rideController.startPreviewFlyThrough(route, bake, this.settings);
       });
 
       shell.querySelectorAll('[data-select-route]').forEach((btn) => {
@@ -1134,8 +1181,8 @@ class HomeRoadsApp {
           const route = this.routes.find((r) => r.id === id);
           if (!route) return;
           this.selectedRouteId = id;
-          const bake = await this.ensureBaked(route, 'curated-offline');
-          this.rideController.startPreviewFlyThrough(route, bake, this.settings);
+          const bake = await this.ensureBaked(route, 'curated-offline').catch(() => null);
+          if (bake) this.rideController.startPreviewFlyThrough(route, bake, this.settings);
         });
       });
 
@@ -1343,8 +1390,7 @@ class HomeRoadsApp {
         const nameEl = shell.querySelector('#custom-wk-name') as HTMLInputElement;
         const jsonEl = shell.querySelector('#custom-wk-json') as HTMLTextAreaElement;
         try {
-          const steps = JSON.parse(jsonEl.value);
-          if (!Array.isArray(steps) || steps.length === 0) throw new Error('Provide a non-empty JSON array of steps.');
+          const steps = parseCustomWorkoutSteps(jsonEl.value);
           const wk: Workout = {
             id: `custom-${Date.now()}`,
             name: nameEl.value.trim() || 'Custom Workout',

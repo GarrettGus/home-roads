@@ -1,0 +1,103 @@
+{
+  "st-anthony-commute": {
+    "summary": "Saint Anthony 8-Mile Commute (Saint Anthony Village -> St. Anthony Pkwy -> Mississippi River -> Downtown Minneapolis)",
+    "waypoints": [
+      {"lat": 45.0245, "lon": -93.2185, "ele": 263},
+      {"lat": 45.021, "lon": -93.2245, "ele": 266},
+      {"lat": 45.0175, "lon": -93.2315, "ele": 269},
+      {"lat": 45.0145, "lon": -93.239, "ele": 274, "note": "St Anthony Pkwy rise"},
+      {"lat": 45.0128, "lon": -93.247, "ele": 271},
+      {"lat": 45.011, "lon": -93.2545, "ele": 264},
+      {"lat": 45.0068, "lon": -93.258, "ele": 259},
+      {"lat": 45.0015, "lon": -93.2575, "ele": 255},
+      {"lat": 44.996, "lon": -93.2562, "ele": 252},
+      {"lat": 44.9905, "lon": -93.2548, "ele": 249},
+      {"lat": 44.9862, "lon": -93.2538, "ele": 248},
+      {"lat": 44.983, "lon": -93.2535, "ele": 248, "isBridge": true, "note": "Mississippi River bridge entry"},
+      {"lat": 44.9806, "lon": -93.2544, "ele": 248, "isBridge": true, "note": "Flat bridge span over river"},
+      {"lat": 44.9785, "lon": -93.2558, "ele": 248, "isBridge": true},
+      {"lat": 44.9765, "lon": -93.2588, "ele": 253, "note": "West bank climb into Minneapolis"},
+      {"lat": 44.9752, "lon": -93.2645, "ele": 259},
+      {"lat": 44.9768, "lon": -93.2712, "ele": 262},
+      {"lat": 44.9802, "lon": -93.2762, "ele": 264},
+      {"lat": 44.9852, "lon": -93.2765, "ele": 260},
+      {"lat": 44.9905, "lon": -93.2738, "ele": 254},
+      {"lat": 44.9958, "lon": -93.2695, "ele": 251},
+      {"lat": 45.0015, "lon": -93.266, "ele": 254},
+      {"lat": 45.0075, "lon": -93.2625, "ele": 260},
+      {"lat": 45.0135, "lon": -93.2575, "ele": 266},
+      {"lat": 45.0185, "lon": -93.2495, "ele": 270},
+      {"lat": 45.022, "lon": -93.2385, "ele": 268},
+      {"lat": 45.0242, "lon": -93.2275, "ele": 265},
+      {"lat": 45.0245, "lon": -93.2185, "ele": 263}
+    ]
+  },
+  "st-anthony-kid-loop": {
+    "summary": "Saint Anthony Park & School Loop (Kid-friendly ~2.1 miles around Silverwood Park & neighborhood)",
+    "waypoints": [
+      {"lat": 45.0242, "lon": -93.2188, "ele": 262},
+      {"lat": 45.0268, "lon": -93.2185, "ele": 264},
+      {"lat": 45.0298, "lon": -93.2202, "ele": 265},
+      {"lat": 45.0322, "lon": -93.2238, "ele": 263},
+      {"lat": 45.0328, "lon": -93.2286, "ele": 261},
+      {"lat": 45.0308, "lon": -93.232, "ele": 261, "isBridge": true, "note": "Silver Lake boardwalk bridge"},
+      {"lat": 45.0285, "lon": -93.2326, "ele": 261, "isBridge": true},
+      {"lat": 45.0258, "lon": -93.2305, "ele": 264},
+      {"lat": 45.0235, "lon": -93.2268, "ele": 265},
+      {"lat": 45.0232, "lon": -93.2225, "ele": 263},
+      {"lat": 45.0242, "lon": -93.2188, "ele": 262}
+    ]
+  },
+  "boston-charles-backbay": {
+    "summary": "Boston Charles River & Back Bay (~4.6 miles)",
+    "waypoints": [
+      {"lat": 42.3519, "lon": -71.0765, "ele": 6, "note": "Commonwealth Ave / Back Bay"},
+      {"lat": 42.3502, "lon": -71.0848, "ele": 7},
+      {"lat": 42.349, "lon": -71.0912, "ele": 8},
+      {"lat": 42.3522, "lon": -71.0928, "ele": 10, "isBridge": true, "note": "Harvard Bridge over Charles River"},
+      {"lat": 42.3558, "lon": -71.0922, "ele": 10, "isBridge": true},
+      {"lat": 42.3584, "lon": -71.0918, "ele": 9, "note": "Memorial Drive Cambridge"},
+      {"lat": 42.3612, "lon": -71.0835, "ele": 7},
+      {"lat": 42.3638, "lon": -71.0745, "ele": 8},
+      {"lat": 42.3662, "lon": -71.0668, "ele": 10, "isBridge": true, "note": "Longfellow Bridge return"},
+      {"lat": 42.3612, "lon": -71.0695, "ele": 10, "isBridge": true},
+      {"lat": 42.358, "lon": -71.0725, "ele": 9, "note": "Beacon Hill edge"},
+      {"lat": 42.3552, "lon": -71.0748, "ele": 12},
+      {"lat": 42.3519, "lon": -71.0765, "ele": 6}
+    ]
+  },
+  "manasquan-coastal-loop": {
+    "summary": "Manasquan Coastal Loop (~4.1 miles, NJ Shore)",
+    "waypoints": [
+      {"lat": 40.1188, "lon": -74.0348, "ele": 4, "note": "Manasquan Beachfront"},
+      {"lat": 40.1135, "lon": -74.0354, "ele": 4},
+      {"lat": 40.1072, "lon": -74.0365, "ele": 3, "note": "Manasquan Inlet"},
+      {"lat": 40.1068, "lon": -74.0432, "ele": 5},
+      {"lat": 40.1092, "lon": -74.0498, "ele": 8},
+      {"lat": 40.114, "lon": -74.0532, "ele": 10},
+      {"lat": 40.1195, "lon": -74.0518, "ele": 9},
+      {"lat": 40.1245, "lon": -74.0472, "ele": 7},
+      {"lat": 40.1275, "lon": -74.0405, "ele": 5},
+      {"lat": 40.1248, "lon": -74.0342, "ele": 4},
+      {"lat": 40.1188, "lon": -74.0348, "ele": 4}
+    ]
+  },
+  "oregon-cascade-ski": {
+    "summary": "Oregon Cascade Ski Approach (~5.2 miles, Mt. Hood Timberline Road)",
+    "waypoints": [
+      {"lat": 45.3025, "lon": -121.744, "ele": 1185, "note": "Government Camp"},
+      {"lat": 45.3065, "lon": -121.7375, "ele": 1218},
+      {"lat": 45.3112, "lon": -121.7315, "ele": 1260},
+      {"lat": 45.3168, "lon": -121.727, "ele": 1312},
+      {"lat": 45.3218, "lon": -121.7222, "ele": 1368},
+      {"lat": 45.326, "lon": -121.7175, "ele": 1418},
+      {"lat": 45.3302, "lon": -121.7142, "ele": 1472},
+      {"lat": 45.334, "lon": -121.7115, "ele": 1525},
+      {"lat": 45.3372, "lon": -121.7095, "ele": 1570, "note": "Timberline Lodge approach"},
+      {"lat": 45.3398, "lon": -121.7082, "ele": 1612},
+      {"lat": 45.3432, "lon": -121.7098, "ele": 1664},
+      {"lat": 45.3468, "lon": -121.7105, "ele": 1715},
+      {"lat": 45.351, "lon": -121.7112, "ele": 1765, "note": "Alpine Vista Finish"}
+    ]
+  }
+}

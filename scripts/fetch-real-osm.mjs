@@ -4,8 +4,9 @@ import path from 'node:path';
 /**
  * Fetches real OpenStreetMap building footprints, secondary roads, water bodies,
  * woods/parks, and named landmarks around each curated Home Roads route corridor
- * and stores compact pre-baked OSM corridor packs in public/osm-packs/<routeId>.json
- * so first load is instant AND 100% real OpenStreetMap geometry.
+ * and stores compact pre-baked OSM corridor packs in src/data/osm-packs/<routeId>.json,
+ * where the app loads them from. Run scripts/fetch-corridor-osm.mjs afterwards: it
+ * merges route-aligned buildings and roads into these packs.
  */
 
 const ROUTE_CORRIDORS = [
@@ -41,7 +42,9 @@ const ROUTE_CORRIDORS = [
   },
 ];
 
-const OUT_DIR = path.resolve('public/osm-packs');
+// The app imports packs from src/data/osm-packs (see src/world/baker.ts); writing
+// to public/osm-packs left every refresh unused.
+const OUT_DIR = path.resolve('src/data/osm-packs');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
 async function queryOverpass(bbox, retries = 2) {

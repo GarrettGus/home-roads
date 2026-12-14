@@ -2,17 +2,18 @@
   "name": "Home Roads — Indoor Cycling",
   "short_name": "Home Roads",
   "description": "Ride your own routes in a 3D world built from OpenStreetMap with your Peloton bridge. Local-first, no subscription.",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "orientation": "landscape",
   "background_color": "#0e1419",
   "theme_color": "#0e1419",
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"
     }
-  ]
+  ],
+  "scope": "./"
 }

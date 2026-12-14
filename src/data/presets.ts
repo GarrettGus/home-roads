@@ -1,5 +1,10 @@
-import { BadgeDef, Profile, Ride, Route, Workout } from '../types';
+import { BadgeDef, Profile, Ride, Route, Workout, WorkoutStep } from '../types';
 import { processRawRoute, RawWaypoint } from '../engine/routeProcessor';
+import { startOfWeekMonday } from '../engine/zones';
+// Single source for the curated routes' waypoints; scripts/fetch-corridor-osm.mjs reads it too.
+import PRESET_WAYPOINTS_JSON from './preset-waypoints.json';
+
+const PRESET_WAYPOINTS = PRESET_WAYPOINTS_JSON as Record<string, { summary: string; waypoints: RawWaypoint[] }>;
 
 export const DEFAULT_PROFILES: Profile[] = [
   {
@@ -44,6 +49,21 @@ export const DEFAULT_PROFILES: Profile[] = [
     requireParentStart: false,
   },
 ];
+
+/**
+ * Ramp steps from 60% to 250% FTP. The test ends when the rider can't hold a step
+ * (they press Finish), so the ramp must outlast anyone whose FTP is set too low:
+ * stopping at 150% capped the result at about 1.1 × the old FTP.
+ */
+const RAMP_TEST_STEPS: WorkoutStep[] = Array.from({ length: 20 }, (_, i) => {
+  const pct = 60 + i * 10;
+  return {
+    label: `Step ${i + 1} (${pct}%)`,
+    durationSec: 60,
+    targetFtpPct: pct / 100,
+    isFtpTestBlock: true,
+  };
+});
 
 export const DEFAULT_WORKOUTS: Workout[] = [
   {
@@ -95,20 +115,11 @@ export const DEFAULT_WORKOUTS: Workout[] = [
   {
     id: 'ramp-test',
     name: 'Ramp Test (FTP Estimate)',
-    description: '1-minute steps climbing +10% FTP each minute until exhaustion. FTP ≈ 75% of best minute.',
+    description: '1-minute steps climbing +10% FTP each minute until exhaustion — press Finish when you can no longer hold the step. FTP ≈ 75% of best minute.',
     category: 'ftp-test',
     steps: [
       { label: 'Easy Warmup', durationSec: 240, targetFtpPct: 0.50, cadenceTarget: 85 },
-      { label: 'Step 1 (60%)', durationSec: 60, targetFtpPct: 0.60, isFtpTestBlock: true },
-      { label: 'Step 2 (70%)', durationSec: 60, targetFtpPct: 0.70, isFtpTestBlock: true },
-      { label: 'Step 3 (80%)', durationSec: 60, targetFtpPct: 0.80, isFtpTestBlock: true },
-      { label: 'Step 4 (90%)', durationSec: 60, targetFtpPct: 0.90, isFtpTestBlock: true },
-      { label: 'Step 5 (100%)', durationSec: 60, targetFtpPct: 1.00, isFtpTestBlock: true },
-      { label: 'Step 6 (110%)', durationSec: 60, targetFtpPct: 1.10, isFtpTestBlock: true },
-      { label: 'Step 7 (120%)', durationSec: 60, targetFtpPct: 1.20, isFtpTestBlock: true },
-      { label: 'Step 8 (130%)', durationSec: 60, targetFtpPct: 1.30, isFtpTestBlock: true },
-      { label: 'Step 9 (140%)', durationSec: 60, targetFtpPct: 1.40, isFtpTestBlock: true },
-      { label: 'Step 10 (150%)', durationSec: 60, targetFtpPct: 1.50, isFtpTestBlock: true },
+      ...RAMP_TEST_STEPS,
       { label: 'Cool Down', durationSec: 300, targetFtpPct: 0.45 },
     ],
   },
@@ -124,100 +135,19 @@ export const DEFAULT_WORKOUTS: Workout[] = [
  */
 export function buildPresetRoutes(): Route[] {
   // 1. Saint Anthony 8-Mile Commute (Saint Anthony Village -> St. Anthony Pkwy -> Mississippi River -> Downtown Minneapolis)
-  const stAnthonyCommuteRaw: RawWaypoint[] = [
-    { lat: 45.0245, lon: -93.2185, ele: 263 },
-    { lat: 45.0210, lon: -93.2245, ele: 266 },
-    { lat: 45.0175, lon: -93.2315, ele: 269 },
-    { lat: 45.0145, lon: -93.2390, ele: 274 }, // St Anthony Pkwy rise
-    { lat: 45.0128, lon: -93.2470, ele: 271 },
-    { lat: 45.0110, lon: -93.2545, ele: 264 },
-    { lat: 45.0068, lon: -93.2580, ele: 259 },
-    { lat: 45.0015, lon: -93.2575, ele: 255 },
-    { lat: 44.9960, lon: -93.2562, ele: 252 },
-    { lat: 44.9905, lon: -93.2548, ele: 249 },
-    { lat: 44.9862, lon: -93.2538, ele: 248 },
-    { lat: 44.9830, lon: -93.2535, ele: 248, isBridge: true }, // Mississippi River bridge entry
-    { lat: 44.9806, lon: -93.2544, ele: 248, isBridge: true }, // Flat bridge span over river
-    { lat: 44.9785, lon: -93.2558, ele: 248, isBridge: true },
-    { lat: 44.9765, lon: -93.2588, ele: 253 }, // West bank climb into Minneapolis
-    { lat: 44.9752, lon: -93.2645, ele: 259 },
-    { lat: 44.9768, lon: -93.2712, ele: 262 },
-    { lat: 44.9802, lon: -93.2762, ele: 264 },
-    { lat: 44.9852, lon: -93.2765, ele: 260 },
-    { lat: 44.9905, lon: -93.2738, ele: 254 },
-    { lat: 44.9958, lon: -93.2695, ele: 251 },
-    { lat: 45.0015, lon: -93.2660, ele: 254 },
-    { lat: 45.0075, lon: -93.2625, ele: 260 },
-    { lat: 45.0135, lon: -93.2575, ele: 266 },
-    { lat: 45.0185, lon: -93.2495, ele: 270 },
-    { lat: 45.0220, lon: -93.2385, ele: 268 },
-    { lat: 45.0242, lon: -93.2275, ele: 265 },
-    { lat: 45.0245, lon: -93.2185, ele: 263 },
-  ];
+  const stAnthonyCommuteRaw: RawWaypoint[] = PRESET_WAYPOINTS['st-anthony-commute'].waypoints;
 
   // 2. Saint Anthony Park & School Loop (Kid-friendly ~2.1 miles around Silverwood Park & neighborhood)
-  const stAnthonyKidRaw: RawWaypoint[] = [
-    { lat: 45.0242, lon: -93.2188, ele: 262 },
-    { lat: 45.0268, lon: -93.2185, ele: 264 },
-    { lat: 45.0298, lon: -93.2202, ele: 265 },
-    { lat: 45.0322, lon: -93.2238, ele: 263 },
-    { lat: 45.0328, lon: -93.2286, ele: 261 },
-    { lat: 45.0308, lon: -93.2320, ele: 261, isBridge: true }, // Silver Lake boardwalk bridge
-    { lat: 45.0285, lon: -93.2326, ele: 261, isBridge: true },
-    { lat: 45.0258, lon: -93.2305, ele: 264 },
-    { lat: 45.0235, lon: -93.2268, ele: 265 },
-    { lat: 45.0232, lon: -93.2225, ele: 263 },
-    { lat: 45.0242, lon: -93.2188, ele: 262 },
-  ];
+  const stAnthonyKidRaw: RawWaypoint[] = PRESET_WAYPOINTS['st-anthony-kid-loop'].waypoints;
 
   // 3. Boston Charles River & Back Bay (~4.6 miles)
-  const bostonRaw: RawWaypoint[] = [
-    { lat: 42.3519, lon: -71.0765, ele: 6 }, // Commonwealth Ave / Back Bay
-    { lat: 42.3502, lon: -71.0848, ele: 7 },
-    { lat: 42.3490, lon: -71.0912, ele: 8 },
-    { lat: 42.3522, lon: -71.0928, ele: 10, isBridge: true }, // Harvard Bridge over Charles River
-    { lat: 42.3558, lon: -71.0922, ele: 10, isBridge: true },
-    { lat: 42.3584, lon: -71.0918, ele: 9 }, // Memorial Drive Cambridge
-    { lat: 42.3612, lon: -71.0835, ele: 7 },
-    { lat: 42.3638, lon: -71.0745, ele: 8 },
-    { lat: 42.3662, lon: -71.0668, ele: 10, isBridge: true }, // Longfellow Bridge return
-    { lat: 42.3612, lon: -71.0695, ele: 10, isBridge: true },
-    { lat: 42.3580, lon: -71.0725, ele: 9 }, // Beacon Hill edge
-    { lat: 42.3552, lon: -71.0748, ele: 12 },
-    { lat: 42.3519, lon: -71.0765, ele: 6 },
-  ];
+  const bostonRaw: RawWaypoint[] = PRESET_WAYPOINTS['boston-charles-backbay'].waypoints;
 
   // 4. Manasquan Coastal Loop (~4.1 miles, NJ Shore)
-  const manasquanRaw: RawWaypoint[] = [
-    { lat: 40.1188, lon: -74.0348, ele: 4 }, // Manasquan Beachfront
-    { lat: 40.1135, lon: -74.0354, ele: 4 },
-    { lat: 40.1072, lon: -74.0365, ele: 3 }, // Manasquan Inlet
-    { lat: 40.1068, lon: -74.0432, ele: 5 },
-    { lat: 40.1092, lon: -74.0498, ele: 8 },
-    { lat: 40.1140, lon: -74.0532, ele: 10 },
-    { lat: 40.1195, lon: -74.0518, ele: 9 },
-    { lat: 40.1245, lon: -74.0472, ele: 7 },
-    { lat: 40.1275, lon: -74.0405, ele: 5 },
-    { lat: 40.1248, lon: -74.0342, ele: 4 },
-    { lat: 40.1188, lon: -74.0348, ele: 4 },
-  ];
+  const manasquanRaw: RawWaypoint[] = PRESET_WAYPOINTS['manasquan-coastal-loop'].waypoints;
 
   // 5. Oregon Cascade Ski Approach (~5.2 miles, Mt. Hood Timberline Road)
-  const oregonRaw: RawWaypoint[] = [
-    { lat: 45.3025, lon: -121.7440, ele: 1185 }, // Government Camp
-    { lat: 45.3065, lon: -121.7375, ele: 1218 },
-    { lat: 45.3112, lon: -121.7315, ele: 1260 },
-    { lat: 45.3168, lon: -121.7270, ele: 1312 },
-    { lat: 45.3218, lon: -121.7222, ele: 1368 },
-    { lat: 45.3260, lon: -121.7175, ele: 1418 },
-    { lat: 45.3302, lon: -121.7142, ele: 1472 },
-    { lat: 45.3340, lon: -121.7115, ele: 1525 },
-    { lat: 45.3372, lon: -121.7095, ele: 1570 }, // Timberline Lodge approach
-    { lat: 45.3398, lon: -121.7082, ele: 1612 },
-    { lat: 45.3432, lon: -121.7098, ele: 1664 },
-    { lat: 45.3468, lon: -121.7105, ele: 1715 },
-    { lat: 45.3510, lon: -121.7112, ele: 1765 }, // Alpine Vista Finish
-  ];
+  const oregonRaw: RawWaypoint[] = PRESET_WAYPOINTS['oregon-cascade-ski'].waypoints;
 
   return [
     processRawRoute(stAnthonyCommuteRaw, {
@@ -311,10 +241,7 @@ export const BADGE_DEFINITIONS: BadgeDef[] = [
     title: '3-Day Streak',
     description: 'Ride on 3 separate days in a week.',
     icon: '🔥',
-    check: (rides) => {
-      const days = new Set(rides.map((r) => r.startTime.slice(0, 10)));
-      return days.size >= 3;
-    },
+    check: (rides) => hasThreeRideDaysInOneWeek(rides),
   },
   {
     id: 'twenty-mile-club',
@@ -325,17 +252,42 @@ export const BADGE_DEFINITIONS: BadgeDef[] = [
   },
 ];
 
-export function computeStreakDays(rides: Ride[]): number {
-  const uniqueDays = Array.from(new Set(rides.map((r) => r.startTime.slice(0, 10)))).sort().reverse();
-  if (uniqueDays.length === 0) return 0;
+/** Local calendar day (YYYY-MM-DD) of a ride, so an evening ride is not filed under tomorrow's UTC date. */
+export function localDayKey(iso: string): string {
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
 
-  let streak = 1;
-  for (let i = 1; i < uniqueDays.length; i++) {
-    const prev = new Date(uniqueDays[i - 1] + 'T12:00:00Z').getTime();
-    const curr = new Date(uniqueDays[i] + 'T12:00:00Z').getTime();
-    const diffDays = Math.round((prev - curr) / 86400000);
-    if (diffDays === 1) streak++;
-    else break;
+/** True when some Monday-to-Sunday week holds rides on at least 3 different days. */
+export function hasThreeRideDaysInOneWeek(rides: Ride[]): boolean {
+  const daysByWeek = new Map<number, Set<string>>();
+  for (const r of rides) {
+    const weekStart = startOfWeekMonday(new Date(r.startTime)).getTime();
+    const days = daysByWeek.get(weekStart) ?? new Set<string>();
+    days.add(localDayKey(r.startTime));
+    daysByWeek.set(weekStart, days);
+    if (days.size >= 3) return true;
+  }
+  return false;
+}
+
+/**
+ * Consecutive days ridden, counting back from today (or from yesterday, so the
+ * streak holds until today is over). A streak that ended earlier is 0.
+ */
+export function computeStreakDays(rides: Ride[], now = new Date()): number {
+  const rideDays = new Set(rides.map((r) => localDayKey(r.startTime)));
+  if (rideDays.size === 0) return 0;
+
+  const cursor = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12);
+  if (!rideDays.has(localDayKey(cursor.toISOString()))) {
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  let streak = 0;
+  while (rideDays.has(localDayKey(cursor.toISOString()))) {
+    streak++;
+    cursor.setDate(cursor.getDate() - 1);
   }
   return streak;
 }

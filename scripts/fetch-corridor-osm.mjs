@@ -7,53 +7,22 @@ import path from 'node:path';
  * so EVERY segment (start, middle, end) has real buildings lining the road.
  */
 
-const ROUTES = [
-  {
-    id: 'st-anthony-commute',
-    radiusM: 170,
-    maxBuildingsPerChunk: 320,
-    pts: [
-      [45.0245, -93.2185], [45.0210, -93.2245], [45.0175, -93.2315], [45.0145, -93.2390],
-      [45.0128, -93.2470], [45.0110, -93.2545], [45.0068, -93.2580], [45.0015, -93.2575],
-      [44.9960, -93.2562], [44.9905, -93.2548], [44.9862, -93.2538], [44.9830, -93.2535],
-      [44.9806, -93.2544], [44.9785, -93.2558], [44.9765, -93.2588], [44.9752, -93.2645],
-      [44.9768, -93.2712], [44.9802, -93.2762], [44.9852, -93.2765], [44.9905, -93.2738],
-      [44.9958, -93.2695], [45.0015, -93.2660], [45.0075, -93.2625], [45.0135, -93.2575],
-      [45.0185, -93.2495], [45.0220, -93.2385], [45.0242, -93.2275], [45.0245, -93.2185],
-    ],
-  },
-  {
-    id: 'st-anthony-kid-loop',
-    radiusM: 190,
-    maxBuildingsPerChunk: 420,
-    pts: [
-      [45.0242, -93.2188], [45.0268, -93.2185], [45.0298, -93.2202], [45.0322, -93.2238],
-      [45.0328, -93.2286], [45.0308, -93.2320], [45.0285, -93.2326], [45.0258, -93.2305],
-      [45.0235, -93.2268], [45.0232, -93.2225], [45.0242, -93.2188],
-    ],
-  },
-  {
-    id: 'boston-charles-backbay',
-    radiusM: 170,
-    maxBuildingsPerChunk: 360,
-    pts: [
-      [42.3519, -71.0765], [42.3502, -71.0848], [42.3490, -71.0912], [42.3522, -71.0928],
-      [42.3558, -71.0922], [42.3584, -71.0918], [42.3612, -71.0835], [42.3638, -71.0745],
-      [42.3662, -71.0668], [42.3612, -71.0695], [42.3580, -71.0725], [42.3552, -71.0748],
-      [42.3519, -71.0765],
-    ],
-  },
-  {
-    id: 'manasquan-coastal-loop',
-    radiusM: 170,
-    maxBuildingsPerChunk: 360,
-    pts: [
-      [40.1188, -74.0348], [40.1135, -74.0354], [40.1072, -74.0365], [40.1068, -74.0432],
-      [40.1092, -74.0498], [40.1140, -74.0532], [40.1195, -74.0518], [40.1245, -74.0472],
-      [40.1275, -74.0405], [40.1248, -74.0342], [40.1188, -74.0348],
-    ],
-  },
+// Waypoints come from the same file the app builds its preset routes from.
+const PRESET_WAYPOINTS = JSON.parse(
+  fs.readFileSync(path.resolve('src/data/preset-waypoints.json'), 'utf8')
+);
+
+const ROUTE_SETTINGS = [
+  { id: 'st-anthony-commute', radiusM: 170, maxBuildingsPerChunk: 320 },
+  { id: 'st-anthony-kid-loop', radiusM: 190, maxBuildingsPerChunk: 420 },
+  { id: 'boston-charles-backbay', radiusM: 170, maxBuildingsPerChunk: 360 },
+  { id: 'manasquan-coastal-loop', radiusM: 170, maxBuildingsPerChunk: 360 },
 ];
+
+const ROUTES = ROUTE_SETTINGS.map((r) => ({
+  ...r,
+  pts: PRESET_WAYPOINTS[r.id].waypoints.map((w) => [w.lat, w.lon]),
+}));
 
 const ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
