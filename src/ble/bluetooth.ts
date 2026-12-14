@@ -16,6 +16,10 @@ export const BLE_UUIDS = {
 } as const;
 
 export const STALE_TIMEOUT_MS = 3000;
+/** Cycling Power: no new crank revolution for this long means the rider stopped pedaling. */
+export const CRANK_IDLE_MS = 2500;
+/** Heart rate older than this is dropped instead of recorded. */
+export const HR_STALE_TIMEOUT_MS = 5000;
 
 export interface FtmsDecodedPacket {
   powerW?: number;
@@ -195,8 +199,16 @@ export class BluetoothManager {
   }
 
   private checkStale(): void {
-    if (!this.telemetry.bridgeConnected) return;
     const now = Date.now();
+    if (
+      this.telemetry.hrBpm != null &&
+      this.telemetry.lastHrAt != null &&
+      now - this.telemetry.lastHrAt > HR_STALE_TIMEOUT_MS
+    ) {
+      this.telemetry.hrBpm = null;
+      this.emit();
+    }
+    if (!this.telemetry.bridgeConnected) return;
     const last = this.telemetry.lastPowerAt ?? this.telemetry.lastCadenceAt;
     if (last != null && now - last > STALE_TIMEOUT_MS) {
       if (!this.telemetry.stale || this.telemetry.powerW !== 0) {
@@ -336,7 +348,11 @@ export class BluetoothManager {
 
     this.bridgeDevice = device;
     this.reconnectAttempt = 0;
-    device.addEventListener('gattserverdisconnected', () => this.handleBridgeDisconnect());
+    this.lastCrankRevs = null;
+    this.lastCrankEventTime = null;
+    device.addEventListener('gattserverdisconnected', () => {
+      if (this.bridgeDevice === device) this.handleBridgeDisconnect();
+    });
     await this.attachBridgeGatt(device);
     return device.name || 'Peloton ESP32 Bridge';
   }
@@ -430,6 +446,14 @@ export class BluetoothManager {
             if (dTime > 0 && dRevs < 20) {
               this.telemetry.cadenceRpm = Math.round((dRevs / (dTime / 1024)) * 60);
               this.telemetry.lastCadenceAt = now;
+            } else if (
+              dRevs === 0 &&
+              this.telemetry.lastCadenceAt != null &&
+              now - this.telemetry.lastCadenceAt > CRANK_IDLE_MS
+            ) {
+              // The crank event time only advances on a new revolution, so a
+              // stopped crank repeats the last values. Report 0 rpm, not the last cadence.
+              this.telemetry.cadenceRpm = 0;
             }
           }
           this.lastCrankRevs = revs;
@@ -452,6 +476,12 @@ export class BluetoothManager {
     if (!this.bridgeDevice) return;
     this.telemetry.bridgeConnected = false;
     this.telemetry.reconnecting = true;
+    // Do not leave the last packet's watts/cadence in place while the link is down:
+    // the recorder and the learned resistance table would keep logging them.
+    this.telemetry.powerW = 0;
+    this.telemetry.cadenceRpm = 0;
+    this.lastCrankRevs = null;
+    this.lastCrankEventTime = null;
     this.emit();
 
     const delays = [1500, 3000, 6000, 10000];
@@ -484,8 +514,11 @@ export class BluetoothManager {
 
     this.hrDevice = device;
     device.addEventListener('gattserverdisconnected', () => {
+      if (this.hrDevice !== device) return;
+      this.hrDevice = null;
       this.telemetry.hrConnected = false;
       this.telemetry.hrSource = 'none';
+      this.telemetry.hrBpm = null;
       this.emit();
     });
 
@@ -515,10 +548,11 @@ export class BluetoothManager {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.bridgeDevice?.gatt?.connected) {
-      this.bridgeDevice.gatt.disconnect();
-    }
+    const device = this.bridgeDevice;
     this.bridgeDevice = null;
+    if (device?.gatt?.connected) {
+      device.gatt.disconnect();
+    }
     this.telemetry.bridgeConnected = false;
     this.telemetry.bridgeSource = 'none';
     this.telemetry.reconnecting = false;

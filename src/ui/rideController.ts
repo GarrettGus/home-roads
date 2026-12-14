@@ -35,6 +35,9 @@ import {
   speedUnit,
 } from './format';
 
+/** Longest frame the ride clock integrates; longer gaps (a backgrounded tab) are dropped. */
+const MAX_FRAME_DT_SEC = 1.0;
+
 export interface RideLaunchOptions {
   profile: Profile;
   route: Route;
@@ -89,6 +92,7 @@ export class RideController {
   private onExitFlyThroughCb: (() => void) | null = null;
   private onSettingsChangedCb: ((s: AppSettings) => void) | null = null;
   private onOpenCreditsCb: (() => void) | null = null;
+  private onSaveErrorCb: ((err: Error) => void) | null = null;
 
   private keyHandler: (e: KeyboardEvent) => void;
 
@@ -101,6 +105,7 @@ export class RideController {
       onExitFlyThrough: () => void;
       onSettingsChanged: (s: AppSettings) => void;
       onOpenCredits: () => void;
+      onSaveError?: (err: Error) => void;
     }
   ) {
     this.stageEl = stageEl;
@@ -110,6 +115,7 @@ export class RideController {
     this.onExitFlyThroughCb = callbacks.onExitFlyThrough;
     this.onSettingsChangedCb = callbacks.onSettingsChanged;
     this.onOpenCreditsCb = callbacks.onOpenCredits;
+    this.onSaveErrorCb = callbacks.onSaveError ?? null;
 
     this.stageEl.innerHTML = `
       <div class="ride-canvas-host" id="ride-canvas-host"></div>
@@ -184,6 +190,16 @@ export class RideController {
     this.hrZoneSeconds = {};
     this.powerZoneSeconds = {};
     this.ftpTestPowerSamples = [];
+    // A resumed ride keeps the zone time and FTP-test watts it had before the reload.
+    for (const s of this.samples) {
+      const hrz = getHrZone(s.hr, this.profile.lthrBpm);
+      if (hrz) this.hrZoneSeconds[hrz.zone] = (this.hrZoneSeconds[hrz.zone] || 0) + 1;
+      const pwz = getPowerZone(s.power, this.profile.ftpW, this.profile.powerZones);
+      this.powerZoneSeconds[pwz.zone] = (this.powerZoneSeconds[pwz.zone] || 0) + 1;
+      if (this.getWorkoutStepAt(s.t)?.step.isFtpTestBlock) {
+        this.ftpTestPowerSamples.push(s.power);
+      }
+    }
     this.lastCheckpointSec = this.elapsedActiveSec;
     this.hudRenderAccum = 1;
 
@@ -265,7 +281,11 @@ export class RideController {
     return Math.min(this.route.lengthM, this.elapsedActiveSec * baseSpeedMps);
   }
 
-  private getCurrentWorkoutStep(): {
+  private getCurrentWorkoutStep() {
+    return this.getWorkoutStepAt(this.elapsedActiveSec);
+  }
+
+  private getWorkoutStepAt(elapsedSec: number): {
     step: Workout['steps'][number];
     stepIdx: number;
     remainingSec: number;
@@ -276,11 +296,11 @@ export class RideController {
     const totalSec = this.workout.steps.reduce((s, st) => s + st.durationSec, 0);
     for (let i = 0; i < this.workout.steps.length; i++) {
       const st = this.workout.steps[i];
-      if (this.elapsedActiveSec < accum + st.durationSec) {
+      if (elapsedSec < accum + st.durationSec) {
         return {
           step: st,
           stepIdx: i,
-          remainingSec: Math.ceil(accum + st.durationSec - this.elapsedActiveSec),
+          remainingSec: Math.ceil(accum + st.durationSec - elapsedSec),
           totalSec,
         };
       }
@@ -294,7 +314,10 @@ export class RideController {
     this.rafId = requestAnimationFrame(() => this.loop());
 
     const now = performance.now();
-    const dt = Math.min(0.1, Math.max(0.001, (now - this.lastTickMs) / 1000));
+    // stepPhysics sub-steps at 0.1 s, so a long frame is safe to integrate. The 1 s
+    // cap only bounds the jump after a backgrounded tab. A 0.1 s cap made ride time
+    // and distance run slower than the clock whenever the scene drew under 10 fps.
+    const dt = Math.min(MAX_FRAME_DT_SEC, Math.max(0.001, (now - this.lastTickMs) / 1000));
     this.lastTickMs = now;
 
     if (this.isFlyThroughOnly) {
@@ -326,13 +349,16 @@ export class RideController {
       this.elapsedActiveSec += dt;
       this.sampleAccumSec += dt;
 
-      if (this.sampleAccumSec >= 1.0) {
+      while (this.sampleAccumSec >= 1.0) {
         this.sampleAccumSec -= 1.0;
+        // With no live bridge data, record what the physics used (0 W), not the last packet.
+        const powerW = signalLost ? 0 : tel.powerW;
+        const cadenceRpm = signalLost ? 0 : tel.cadenceRpm;
         const samplePos = sampleRouteAtDistance(this.route, this.physicsState.distanceM);
         const rec: RideSample = {
-          t: Math.floor(this.elapsedActiveSec),
-          power: Math.round(tel.powerW),
-          cadence: Math.round(tel.cadenceRpm),
+          t: Math.floor(this.elapsedActiveSec - this.sampleAccumSec),
+          power: Math.round(powerW),
+          cadence: Math.round(cadenceRpm),
           hr: tel.hrBpm,
           resistance: tel.resistancePct,
           speedMps: Number(this.physicsState.speedMps.toFixed(3)),
@@ -349,24 +375,24 @@ export class RideController {
         if (hrz) {
           this.hrZoneSeconds[hrz.zone] = (this.hrZoneSeconds[hrz.zone] || 0) + 1;
         }
-        const pwz = getPowerZone(tel.powerW, this.profile.ftpW, this.profile.powerZones);
+        const pwz = getPowerZone(powerW, this.profile.ftpW, this.profile.powerZones);
         this.powerZoneSeconds[pwz.zone] = (this.powerZoneSeconds[pwz.zone] || 0) + 1;
 
-        // Track learned resistance-to-watts mapping
-        if (tel.resistancePct != null && tel.cadenceRpm >= 35 && tel.powerW > 10) {
-          this.resistanceMap.addSample(tel.resistancePct, tel.cadenceRpm, tel.powerW);
+        // Track learned resistance-to-watts mapping (live data only)
+        if (!signalLost && tel.resistancePct != null && cadenceRpm >= 35 && powerW > 10) {
+          this.resistanceMap.addSample(tel.resistancePct, cadenceRpm, powerW);
           this.newResistanceSamples.push({
             resistancePct: tel.resistancePct,
-            cadenceRpm: tel.cadenceRpm,
-            powerW: tel.powerW,
+            cadenceRpm,
+            powerW,
             timestamp: Date.now(),
           });
         }
 
         // Track FTP test block samples
-        const wk = this.getCurrentWorkoutStep();
+        const wk = this.getWorkoutStepAt(rec.t);
         if (wk?.step.isFtpTestBlock) {
-          this.ftpTestPowerSamples.push(tel.powerW);
+          this.ftpTestPowerSamples.push(powerW);
         }
 
         // Reload checkpoint every 10 active seconds
@@ -410,7 +436,6 @@ export class RideController {
   public async finishRide(completedRoute = false): Promise<void> {
     if (!this.isActive || this.isFlyThroughOnly) return;
     this.stopLoop();
-    localStore.clearActiveRideCheckpoint();
 
     const durationSec = Math.max(1, Math.floor(this.elapsedActiveSec));
     const samples = this.samples;
@@ -460,10 +485,32 @@ export class RideController {
       powerZoneSeconds: this.powerZoneSeconds,
     };
 
+    // The learned table is a nice-to-have; never let it block saving the ride.
     if (this.newResistanceSamples.length > 0) {
-      await localStore.addResistanceSamples(this.newResistanceSamples.slice(-600));
+      try {
+        await localStore.addResistanceSamples(this.newResistanceSamples.slice(-600));
+      } catch (err) {
+        console.warn('Could not save learned resistance samples', err);
+      }
     }
-    await localStore.saveRide(ride);
+    try {
+      await localStore.saveRide(ride);
+    } catch (err) {
+      // Keep the reload checkpoint so the ride can still be resumed and saved.
+      localStore.saveActiveRideCheckpoint({
+        profileId: this.profile.id,
+        routeId: this.route.id,
+        workoutId: this.workout.id,
+        startTime: this.rideStartIso,
+        elapsedSec: Math.floor(this.elapsedActiveSec),
+        distanceM: this.physicsState.distanceM,
+        samples: this.samples,
+        savedAt: Date.now(),
+      });
+      this.onSaveErrorCb?.(err as Error);
+      return;
+    }
+    localStore.clearActiveRideCheckpoint();
 
     // Suggest new FTP if the rider completed at least one full minute of a test block.
     // Ramp tests use 75% of the best minute, not the average of the easy steps.

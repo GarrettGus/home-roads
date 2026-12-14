@@ -28,7 +28,7 @@ export interface BakeOptions {
 }
 
 // 6 rebuilds main's corridor-coverage bake (5) and applies the terrain and water fixes.
-const BAKE_VERSION = 6;
+export const BAKE_VERSION = 6;
 
 const OSM_PACK_MODULES = import.meta.glob('../data/osm-packs/*.json', { eager: true }) as Record<
   string,
@@ -848,7 +848,9 @@ export async function bakeWorldForRoute(
     }
 
     // Ensure Atlantic Ocean shoreline sits right off Manasquan Beachfront
-    if (route.theme === 'coastal') {
+    // Local coordinates are only valid for the preset route's origin.
+    const addAtlantic = route.id === 'manasquan-coastal-loop';
+    if (addAtlantic) {
       const ocean = [120, -1400, 560, -1400, 560, 1600, 120, 1600];
       water.push({
         polygon: ocean,
@@ -878,7 +880,7 @@ export async function bakeWorldForRoute(
       crossRoads.push({ points: roadPts, width, kind: rd.hw, name: rd.name || undefined });
     }
 
-    const osmWaterCount = route.theme === 'coastal' ? water.length - 1 : water.length;
+    const osmWaterCount = addAtlantic ? water.length - 1 : water.length;
     lowerWaterBeds(
       terrain,
       waterPolys.slice(0, osmWaterCount),

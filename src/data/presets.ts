@@ -1,5 +1,6 @@
 import { BadgeDef, Profile, Ride, Route, Workout } from '../types';
 import { processRawRoute, RawWaypoint } from '../engine/routeProcessor';
+import { startOfWeekMonday } from '../engine/zones';
 
 export const DEFAULT_PROFILES: Profile[] = [
   {
@@ -311,10 +312,7 @@ export const BADGE_DEFINITIONS: BadgeDef[] = [
     title: '3-Day Streak',
     description: 'Ride on 3 separate days in a week.',
     icon: '🔥',
-    check: (rides) => {
-      const days = new Set(rides.map((r) => r.startTime.slice(0, 10)));
-      return days.size >= 3;
-    },
+    check: (rides) => hasThreeRideDaysInOneWeek(rides),
   },
   {
     id: 'twenty-mile-club',
@@ -325,17 +323,42 @@ export const BADGE_DEFINITIONS: BadgeDef[] = [
   },
 ];
 
-export function computeStreakDays(rides: Ride[]): number {
-  const uniqueDays = Array.from(new Set(rides.map((r) => r.startTime.slice(0, 10)))).sort().reverse();
-  if (uniqueDays.length === 0) return 0;
+/** Local calendar day (YYYY-MM-DD) of a ride, so an evening ride is not filed under tomorrow's UTC date. */
+export function localDayKey(iso: string): string {
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
 
-  let streak = 1;
-  for (let i = 1; i < uniqueDays.length; i++) {
-    const prev = new Date(uniqueDays[i - 1] + 'T12:00:00Z').getTime();
-    const curr = new Date(uniqueDays[i] + 'T12:00:00Z').getTime();
-    const diffDays = Math.round((prev - curr) / 86400000);
-    if (diffDays === 1) streak++;
-    else break;
+/** True when some Monday-to-Sunday week holds rides on at least 3 different days. */
+export function hasThreeRideDaysInOneWeek(rides: Ride[]): boolean {
+  const daysByWeek = new Map<number, Set<string>>();
+  for (const r of rides) {
+    const weekStart = startOfWeekMonday(new Date(r.startTime)).getTime();
+    const days = daysByWeek.get(weekStart) ?? new Set<string>();
+    days.add(localDayKey(r.startTime));
+    daysByWeek.set(weekStart, days);
+    if (days.size >= 3) return true;
+  }
+  return false;
+}
+
+/**
+ * Consecutive days ridden, counting back from today (or from yesterday, so the
+ * streak holds until today is over). A streak that ended earlier is 0.
+ */
+export function computeStreakDays(rides: Ride[], now = new Date()): number {
+  const rideDays = new Set(rides.map((r) => localDayKey(r.startTime)));
+  if (rideDays.size === 0) return 0;
+
+  const cursor = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12);
+  if (!rideDays.has(localDayKey(cursor.toISOString()))) {
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  let streak = 0;
+  while (rideDays.has(localDayKey(cursor.toISOString()))) {
+    streak++;
+    cursor.setDate(cursor.getDate() - 1);
   }
   return streak;
 }

@@ -16,7 +16,8 @@ import {
 import { ActiveRideCheckpoint, DEFAULT_SETTINGS, localStore } from './storage/db';
 import { BluetoothManager } from './ble/bluetooth';
 import { LearnedResistanceMap } from './engine/resistanceMap';
-import { bakeWorldForRoute, BakeProgress } from './world/baker';
+import { BAKE_VERSION, bakeWorldForRoute, BakeProgress } from './world/baker';
+import { parseCustomWorkoutSteps } from './engine/workoutSteps';
 import {
   encodeRideToFit,
   encodeRideToGpx,
@@ -91,7 +92,8 @@ class HomeRoadsApp {
 
   private registerServiceWorker(): void {
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      // BASE_URL keeps the worker inside the app's scope on GitHub Pages (/home-roads/).
+      navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {});
     }
   }
 
@@ -150,6 +152,11 @@ class HomeRoadsApp {
         this.showCreditsModal = true;
         this.renderModal();
       },
+      onSaveError: (err) => {
+        this.pendingCheckpoint = localStore.loadActiveRideCheckpoint();
+        this.render();
+        this.toast(`Could not save the ride (${err.message}). It is kept as an interrupted ride: resume it to try again.`);
+      },
     });
 
     this.ble.subscribe((tel) => {
@@ -169,7 +176,7 @@ class HomeRoadsApp {
     // Pre-bake Saint Anthony Commute with real OSM + Esri Satellite + AWS Terrarium on first visit
     const defaultRoute = this.routes.find((r) => r.id === this.selectedRouteId);
     const existingDefaultBake = defaultRoute ? this.bakes.get(defaultRoute.id) : undefined;
-    if (defaultRoute && (!existingDefaultBake || existingDefaultBake.bakeVersion < 6)) {
+    if (defaultRoute && (!existingDefaultBake || existingDefaultBake.bakeVersion < BAKE_VERSION)) {
       const bake = await bakeWorldForRoute(defaultRoute, { mode: 'curated-offline' });
       await localStore.saveBake(bake);
       this.bakes.set(defaultRoute.id, bake);
@@ -205,7 +212,7 @@ class HomeRoadsApp {
 
   private async ensureBaked(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles' = 'curated-offline', pmtilesFile?: File): Promise<WorldBake> {
     const existing = this.bakes.get(route.id);
-    if (mode === 'curated-offline' && existing && existing.bakeVersion >= 6) {
+    if (mode === 'curated-offline' && existing && existing.bakeVersion >= BAKE_VERSION) {
       return existing;
     }
     this.bakingProgress = { stage: 'Starting real OSM + Satellite world bake…', pct: 5 };
@@ -1343,8 +1350,7 @@ class HomeRoadsApp {
         const nameEl = shell.querySelector('#custom-wk-name') as HTMLInputElement;
         const jsonEl = shell.querySelector('#custom-wk-json') as HTMLTextAreaElement;
         try {
-          const steps = JSON.parse(jsonEl.value);
-          if (!Array.isArray(steps) || steps.length === 0) throw new Error('Provide a non-empty JSON array of steps.');
+          const steps = parseCustomWorkoutSteps(jsonEl.value);
           const wk: Workout = {
             id: `custom-${Date.now()}`,
             name: nameEl.value.trim() || 'Custom Workout',

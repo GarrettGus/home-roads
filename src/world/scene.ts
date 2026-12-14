@@ -301,14 +301,28 @@ export class HomeRoadsWorldRenderer {
     this.baseEle = route.points[0]?.ele ?? 250;
     this.camInitialized = false;
 
+    // material.dispose() leaves its textures on the GPU. Free the per-world ones
+    // (satellite photo, cloned bump map, sign canvases) but keep the shared set.
+    const sharedTextures = new Set<THREE.Texture>([
+      ...Object.values(this.facadeTextures),
+      this.facadeBumpTex,
+      this.roadDiffuseTex,
+      this.roadNormalTex,
+    ]);
+    const disposeMaterial = (m: THREE.Material) => {
+      for (const value of Object.values(m)) {
+        if (value instanceof THREE.Texture && !sharedTextures.has(value)) value.dispose();
+      }
+      m.dispose();
+    };
     while (this.worldGroup.children.length > 0) {
       const child = this.worldGroup.children[0];
       this.worldGroup.remove(child);
       child.traverse((obj) => {
         if (obj instanceof THREE.Mesh || obj instanceof THREE.Sprite) {
           obj.geometry?.dispose();
-          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-          else obj.material?.dispose();
+          if (Array.isArray(obj.material)) obj.material.forEach(disposeMaterial);
+          else if (obj.material) disposeMaterial(obj.material);
         }
       });
     }
