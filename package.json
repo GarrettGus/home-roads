@@ -1,0 +1,28 @@
+{
+  "name": "home-roads",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Home Roads: local-first 3D indoor cycling app built on OpenStreetMap, AWS Terrain Tiles, three.js, Web Bluetooth, and Garmin FIT SDK.",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 4173",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@garmin/fitsdk": "^21.178.0",
+    "@mapbox/vector-tile": "^2.0.3",
+    "earcut": "^3.0.1",
+    "pbf": "^4.0.1",
+    "pmtiles": "^4.3.0",
+    "three": "^0.174.0"
+  },
+  "devDependencies": {
+    "@types/earcut": "^2.1.4",
+    "@types/three": "^0.174.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.7"
+  }
+}

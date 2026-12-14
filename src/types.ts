@@ -1,0 +1,278 @@
+export type Units = 'imperial' | 'metric';
+
+export type CdAPreset = 'aero' | 'hoods' | 'upright' | 'kid';
+
+export const CDA_PRESET_VALUES: Record<CdAPreset, { label: string; cda: number }> = {
+  aero: { label: 'Aero / Drops (0.28 m²)', cda: 0.28 },
+  hoods: { label: 'Upright on Hoods (0.35 m²)', cda: 0.35 },
+  upright: { label: 'Relaxed Upright (0.42 m²)', cda: 0.42 },
+  kid: { label: 'Kid Bike (0.32 m²)', cda: 0.32 },
+};
+
+export interface PowerZoneBand {
+  zone: number;
+  name: string;
+  minPct: number;
+  maxPct: number; // Infinity for top band
+  color: string;
+}
+
+export interface HRZoneBand {
+  zone: string;
+  name: string;
+  minPct: number;
+  maxPct: number;
+  minBpm: number;
+  maxBpm: number;
+  color: string;
+}
+
+export interface Profile {
+  id: string;
+  name: string;
+  riderMassKg: number;
+  bikeMassKg: number;
+  cdaPreset: CdAPreset;
+  crr: number;
+  ftpW: number;
+  lthrBpm: number;
+  kidMode: boolean;
+  units: Units;
+  avatarColor: string;
+  powerZones?: PowerZoneBand[];
+  requireParentStart?: boolean;
+}
+
+export interface RoutePoint {
+  lat: number;
+  lon: number;
+  ele: number;        // meters (smoothed)
+  distM: number;      // cumulative distance in meters
+  grade: number;      // fractional grade (e.g. 0.04 for 4%), smoothed over ~50m
+  x: number;          // local East (m) from route origin
+  z: number;          // local South (m) from route origin (Three.js +Z = South, +X = East)
+  isBridge?: boolean;
+  isTunnel?: boolean;
+}
+
+export interface Route {
+  id: string;
+  name: string;
+  region: string;
+  description: string;
+  source: 'preset' | 'gpx' | 'fit' | 'drawn';
+  points: RoutePoint[];
+  lengthM: number;
+  ascentM: number;
+  originLat: number;
+  originLon: number;
+  kidFriendly?: boolean;
+  finishLandmark?: string;
+  theme?: 'midwest' | 'boston' | 'coastal' | 'alpine';
+  createdAt: string;
+}
+
+export interface BakedBuilding {
+  // Local ENU polygon ring: [x0, z0, x1, z1, ...]
+  footprint: number[];
+  baseY: number;
+  height: number;
+  roofColor: string;
+  wallColor: string;
+  kind: 'house' | 'brownstone' | 'commercial' | 'lodge' | 'civic';
+  roofShape?: 'flat' | 'gabled';
+  name?: string;
+}
+
+export interface BakedWater {
+  polygon: number[]; // [x0, z0, x1, z1, ...]
+  elevationY: number;
+  name?: string;
+}
+
+export interface BakedCrossRoad {
+  points: number[]; // [x0, y0, z0, x1, y1, z1, ...]
+  width: number;
+  kind: string;
+  name?: string;
+}
+
+export interface BakedLandmark {
+  x: number;
+  y: number;
+  z: number;
+  name: string;
+}
+
+export interface BakedTree {
+  x: number;
+  y: number;
+  z: number;
+  scale: number;
+  kind: 'deciduous' | 'pine';
+}
+
+export interface BakedLamp {
+  x: number;
+  y: number;
+  z: number;
+  rotationY: number;
+}
+
+export interface BakedTerrainGrid {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  cols: number;
+  rows: number;
+  heights: number[]; // length cols * rows
+  satelliteDataUrl?: string; // Stitched Esri World Imagery aerial photo draped onto terrain
+}
+
+export interface BakeSourceAttribution {
+  name: string;
+  license: string;
+  url: string;
+  fetchedAt: string;
+}
+
+export interface WorldBake {
+  routeId: string;
+  bakeVersion: number;
+  mode: 'live-osm' | 'pmtiles' | 'curated-offline';
+  bbox: { south: number; west: number; north: number; east: number };
+  corridorM: number;
+  sources: BakeSourceAttribution[];
+  bakedAt: string;
+  sizeBytes: number;
+  terrain: BakedTerrainGrid;
+  buildings: BakedBuilding[];
+  water: BakedWater[];
+  crossRoads?: BakedCrossRoad[];
+  landmarks?: BakedLandmark[];
+  trees: BakedTree[];
+  lamps: BakedLamp[];
+  realOsmCount?: {
+    buildings: number;
+    water: number;
+    roads: number;
+    trees: number;
+    landmarks: number;
+    hasSatellite: boolean;
+    hasTerrarium: boolean;
+  };
+}
+
+export interface RideSample {
+  t: number;          // seconds since ride start (paused time excluded)
+  power: number;      // W
+  cadence: number;    // rpm
+  hr: number | null;  // bpm
+  resistance: number | null; // %
+  speedMps: number;   // m/s (virtual physics speed)
+  distanceM: number;  // m
+  lat: number;
+  lon: number;
+  elevationM: number;
+  gradePct: number;
+}
+
+export interface Ride {
+  id: string;
+  profileId: string;
+  routeId: string;
+  routeName: string;
+  startTime: string;  // ISO
+  durationSec: number;
+  distanceM: number;
+  ascentM: number;
+  avgPowerW: number;
+  maxPowerW: number;
+  avgCadenceRpm: number;
+  avgHrBpm: number | null;
+  avgSpeedMps: number;
+  workoutId: string | null;
+  workoutName: string | null;
+  difficultyPct: number;
+  samples: RideSample[];
+  exportedTo: {
+    fit?: string;
+    strava?: string;
+    garminManual?: boolean;
+    appleHealth?: string;
+  };
+  hrZoneSeconds: Record<string, number>;
+  powerZoneSeconds: Record<number, number>;
+}
+
+export interface WorkoutStep {
+  label: string;
+  durationSec: number;
+  targetFtpPct: number;      // e.g. 0.75 for 75% FTP
+  cadenceTarget?: number;    // optional rpm
+  isFtpTestBlock?: boolean;
+}
+
+export interface Workout {
+  id: string;
+  name: string;
+  description: string;
+  category: 'free' | 'endurance' | 'intervals' | 'ftp-test' | 'kid' | 'custom';
+  steps: WorkoutStep[];
+}
+
+export interface ResistanceSample {
+  resistancePct: number;
+  cadenceRpm: number;
+  powerW: number;
+  timestamp: number;
+}
+
+export type WeatherPreset = 'clear' | 'october' | 'snow';
+export type TimeOfDayPreset = 'morning' | 'midday' | 'golden' | 'dusk' | 'night';
+export type CameraMode = 'chase' | 'cockpit' | 'scenic';
+
+export interface GhostConfig {
+  enabled: boolean;
+  source: 'last-ride' | 'dad-handicap';
+  handicapPct: number; // e.g., 75% means ghost runs at 75% of Dad's power/speed
+  sourceRideId?: string;
+  label: string;
+}
+
+export interface BleTelemetry {
+  powerW: number;
+  cadenceRpm: number;
+  resistancePct: number | null;
+  hrBpm: number | null;
+  bridgeConnected: boolean;
+  bridgeSource: 'ftms' | 'cycling-power' | 'simulator' | 'none';
+  bridgeFirmware: string | null;
+  hrConnected: boolean;
+  hrSource: 'ble-hr' | 'simulator' | 'none';
+  lastPowerAt: number | null;
+  lastCadenceAt: number | null;
+  lastResistanceAt: number | null;
+  lastHrAt: number | null;
+  stale: boolean;
+  reconnecting: boolean;
+}
+
+export interface AppSettings {
+  activeProfileId: string;
+  garminStravaAutoSync: boolean;
+  stravaAccessToken: string;
+  weather: WeatherPreset;
+  timeOfDay: TimeOfDayPreset;
+  cameraMode: CameraMode;
+  difficultyPct: number;
+}
+
+export interface BadgeDef {
+  id: string;
+  title: string;
+  description: string;
+  icon: string;
+  check: (rides: Ride[], profile: Profile) => boolean;
+}

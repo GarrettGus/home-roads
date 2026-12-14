@@ -1,0 +1,266 @@
+import {
+  AppSettings,
+  Profile,
+  ResistanceSample,
+  Ride,
+  Route,
+  WorldBake,
+  Workout,
+} from '../types';
+import { buildPresetRoutes, DEFAULT_PROFILES, DEFAULT_WORKOUTS } from '../data/presets';
+
+const DB_NAME = 'home-roads-db';
+const DB_VERSION = 1;
+
+const STORES = {
+  profiles: 'profiles',
+  routes: 'routes',
+  bakes: 'bakes',
+  rides: 'rides',
+  workouts: 'workouts',
+  resistance: 'resistance',
+  meta: 'meta',
+} as const;
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  activeProfileId: 'garrett',
+  garminStravaAutoSync: true,
+  stravaAccessToken: '',
+  weather: 'clear',
+  timeOfDay: 'golden',
+  cameraMode: 'chase',
+  difficultyPct: 100,
+};
+
+const ACTIVE_RIDE_CHECKPOINT_KEY = 'home-roads-active-ride-v1';
+
+export interface ActiveRideCheckpoint {
+  profileId: string;
+  routeId: string;
+  workoutId: string | null;
+  startTime: string;
+  elapsedSec: number;
+  distanceM: number;
+  samples: Ride['samples'];
+  savedAt: number;
+}
+
+class LocalStore {
+  private dbPromise: Promise<IDBDatabase> | null = null;
+
+  private open(): Promise<IDBDatabase> {
+    if (this.dbPromise) return this.dbPromise;
+    this.dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORES.profiles)) {
+          db.createObjectStore(STORES.profiles, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORES.routes)) {
+          db.createObjectStore(STORES.routes, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORES.bakes)) {
+          db.createObjectStore(STORES.bakes, { keyPath: 'routeId' });
+        }
+        if (!db.objectStoreNames.contains(STORES.rides)) {
+          db.createObjectStore(STORES.rides, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORES.workouts)) {
+          db.createObjectStore(STORES.workouts, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORES.resistance)) {
+          db.createObjectStore(STORES.resistance, { autoIncrement: true });
+        }
+        if (!db.objectStoreNames.contains(STORES.meta)) {
+          db.createObjectStore(STORES.meta, { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return this.dbPromise;
+  }
+
+  private async getAll<T>(storeName: string): Promise<T[]> {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).getAll();
+      req.onsuccess = () => resolve(req.result as T[]);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  private async getByKey<T>(storeName: string, key: IDBValidKey): Promise<T | undefined> {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result as T | undefined);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  private async put<T>(storeName: string, value: T): Promise<void> {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put(value);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  private async del(storeName: string, key: IDBValidKey): Promise<void> {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async init(): Promise<void> {
+    const existingProfiles = await this.getAll<Profile>(STORES.profiles);
+    if (existingProfiles.length === 0) {
+      for (const p of DEFAULT_PROFILES) {
+        await this.put(STORES.profiles, p);
+      }
+    }
+
+    const existingRoutes = await this.getAll<Route>(STORES.routes);
+    if (existingRoutes.length === 0) {
+      for (const r of buildPresetRoutes()) {
+        await this.put(STORES.routes, r);
+      }
+    }
+
+    const existingWorkouts = await this.getAll<Workout>(STORES.workouts);
+    if (existingWorkouts.length === 0) {
+      for (const w of DEFAULT_WORKOUTS) {
+        await this.put(STORES.workouts, w);
+      }
+    }
+  }
+
+  // Profiles
+  getProfiles(): Promise<Profile[]> {
+    return this.getAll<Profile>(STORES.profiles);
+  }
+  saveProfile(profile: Profile): Promise<void> {
+    return this.put(STORES.profiles, profile);
+  }
+  deleteProfile(id: string): Promise<void> {
+    return this.del(STORES.profiles, id);
+  }
+
+  // Routes
+  getRoutes(): Promise<Route[]> {
+    return this.getAll<Route>(STORES.routes);
+  }
+  saveRoute(route: Route): Promise<void> {
+    return this.put(STORES.routes, route);
+  }
+  deleteRoute(id: string): Promise<void> {
+    return this.del(STORES.routes, id);
+  }
+
+  // World Bakes
+  getAllBakes(): Promise<WorldBake[]> {
+    return this.getAll<WorldBake>(STORES.bakes);
+  }
+  getBake(routeId: string): Promise<WorldBake | undefined> {
+    return this.getByKey<WorldBake>(STORES.bakes, routeId);
+  }
+  saveBake(bake: WorldBake): Promise<void> {
+    return this.put(STORES.bakes, bake);
+  }
+  deleteBake(routeId: string): Promise<void> {
+    return this.del(STORES.bakes, routeId);
+  }
+
+  // Rides
+  async getRides(): Promise<Ride[]> {
+    const rides = await this.getAll<Ride>(STORES.rides);
+    return rides.sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
+  }
+  saveRide(ride: Ride): Promise<void> {
+    return this.put(STORES.rides, ride);
+  }
+  deleteRide(id: string): Promise<void> {
+    return this.del(STORES.rides, id);
+  }
+
+  // Workouts
+  getWorkouts(): Promise<Workout[]> {
+    return this.getAll<Workout>(STORES.workouts);
+  }
+  saveWorkout(workout: Workout): Promise<void> {
+    return this.put(STORES.workouts, workout);
+  }
+  deleteWorkout(id: string): Promise<void> {
+    return this.del(STORES.workouts, id);
+  }
+
+  // Learned resistance samples (capped cleanly)
+  async getResistanceSamples(): Promise<ResistanceSample[]> {
+    return this.getAll<ResistanceSample>(STORES.resistance);
+  }
+  async addResistanceSamples(samples: ResistanceSample[]): Promise<void> {
+    if (samples.length === 0) return;
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORES.resistance, 'readwrite');
+      const store = tx.objectStore(STORES.resistance);
+      for (const s of samples) {
+        store.add(s);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  // Settings
+  async getSettings(): Promise<AppSettings> {
+    const rec = await this.getByKey<{ key: string; value: AppSettings }>(STORES.meta, 'settings');
+    return { ...DEFAULT_SETTINGS, ...(rec?.value || {}) };
+  }
+  async saveSettings(settings: AppSettings): Promise<void> {
+    await this.put(STORES.meta, { key: 'settings', value: settings });
+  }
+
+  // Crash/reload recovery checkpoint (per spec: restore ride state after a reload)
+  saveActiveRideCheckpoint(cp: ActiveRideCheckpoint): void {
+    try {
+      localStorage.setItem(ACTIVE_RIDE_CHECKPOINT_KEY, JSON.stringify(cp));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  loadActiveRideCheckpoint(): ActiveRideCheckpoint | null {
+    try {
+      const raw = localStorage.getItem(ACTIVE_RIDE_CHECKPOINT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as ActiveRideCheckpoint;
+      // Expire checkpoints older than 12 hours
+      if (Date.now() - parsed.savedAt > 12 * 3600 * 1000) {
+        this.clearActiveRideCheckpoint();
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  clearActiveRideCheckpoint(): void {
+    try {
+      localStorage.removeItem(ACTIVE_RIDE_CHECKPOINT_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export const localStore = new LocalStore();
