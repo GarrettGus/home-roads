@@ -8,7 +8,7 @@ import {
   computeGradeCue,
 } from '../src/engine/physics';
 import { buildFrielHrZones, getHrZone, suggestFtpFromTest } from '../src/engine/zones';
-import { uploadFitToStrava } from '../src/engine/stravaUpload';
+import { uploadFitToStrava } from '../api/_lib/stravaUpload';
 import { buildRibbonSections } from '../src/world/roadRibbon';
 import { pointOverlapsWater } from '../src/world/baker';
 import { LearnedResistanceMap } from '../src/engine/resistanceMap';

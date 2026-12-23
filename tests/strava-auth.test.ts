@@ -3,8 +3,8 @@ import {
   accessTokenNeedsRefresh,
   grantedScopeIncludes,
   parseStravaTokenResponse,
-} from '../src/engine/stravaTokens';
-import { uploadFitToStrava } from '../src/engine/stravaUpload';
+} from '../api/_lib/stravaTokens';
+import { uploadFitToStrava } from '../api/_lib/stravaUpload';
 import {
   consumeStravaOAuthReturn,
   fetchStravaOAuthStatus,
@@ -12,8 +12,8 @@ import {
   stravaOAuthErrorMessage,
   uploadFitViaStravaSession,
 } from '../src/engine/stravaAuth';
-import { handleStravaRequest } from '../src/server/stravaApi';
-import { parseCookieHeader, STRAVA_COOKIE } from '../src/server/stravaCookies';
+import { handleStravaRequest } from '../api/_lib/stravaApi';
+import { parseCookieHeader, STRAVA_COOKIE } from '../api/_lib/stravaCookies';
 
 const ENV = { clientId: '12345', clientSecret: 'server-secret' };
 

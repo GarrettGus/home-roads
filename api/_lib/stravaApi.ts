@@ -1,4 +1,4 @@
-import { uploadFitToStrava } from '../engine/stravaUpload';
+import { uploadFitToStrava } from './stravaUpload.js';
 import {
   accessTokenNeedsRefresh,
   grantedScopeIncludes,
@@ -6,7 +6,7 @@ import {
   stravaTokenErrorMessage,
   type StravaTokenResponse,
   type StravaTokenSet,
-} from '../engine/stravaTokens';
+} from './stravaTokens.js';
 import {
   appendCookies,
   clearCookie,
@@ -18,7 +18,7 @@ import {
   serializeCookie,
   STRAVA_COOKIE,
   tokenCookies,
-} from './stravaCookies';
+} from './stravaCookies.js';
 
 const STRAVA_AUTHORIZE_URL = 'https://www.strava.com/oauth/authorize';
 const STRAVA_TOKEN_URL = 'https://www.strava.com/oauth/token';

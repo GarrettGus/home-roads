@@ -1,4 +1,4 @@
-import { handleStravaRequest } from '../../src/server/stravaApi';
+import { handleStravaRequest } from '../_lib/stravaApi.js';
 
 export default {
   fetch(request: Request) {
