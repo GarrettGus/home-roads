@@ -224,17 +224,19 @@ export function parseFitToRoute(bytes: Uint8Array, fallbackName = 'Imported FIT 
   const raw: RawWaypoint[] = [];
 
   for (const r of records) {
+    if (r.positionLat == null || r.positionLong == null) continue;
     const latSc = Number(r.positionLat);
     const lonSc = Number(r.positionLong);
     if (!Number.isFinite(latSc) || !Number.isFinite(lonSc)) continue;
     const lat = latSc * SEMICIRCLES_TO_DEG;
     const lon = lonSc * SEMICIRCLES_TO_DEG;
     if (Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
-    const ele = Number.isFinite(Number(r.enhancedAltitude))
-      ? Number(r.enhancedAltitude)
-      : Number.isFinite(Number(r.altitude))
-      ? Number(r.altitude)
-      : 250;
+    const ele =
+      r.enhancedAltitude != null && Number.isFinite(Number(r.enhancedAltitude))
+        ? Number(r.enhancedAltitude)
+        : r.altitude != null && Number.isFinite(Number(r.altitude))
+        ? Number(r.altitude)
+        : 250;
     raw.push({ lat, lon, ele });
   }
 

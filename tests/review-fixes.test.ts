@@ -191,4 +191,69 @@ describe('Ghost rider source', () => {
     // No adult ride on this route: steady pacer, not Dad's ride from another route.
     expect(pickGhostRide(rides, profiles, 'lake', 'kid', 'dad-handicap')).toBeNull();
   });
+
+  it('interpolates ghost distance smoothly between samples by timestamp', async () => {
+    const { interpolateGhostDistance } = await import('../src/engine/ghost');
+    const mkSample = (t: number, distanceM: number) => ({
+      t,
+      power: 150,
+      cadence: 85,
+      hr: null,
+      resistance: null,
+      speedMps: 10,
+      distanceM,
+      lat: 0,
+      lon: 0,
+      elevationM: 0,
+      gradePct: 0,
+    });
+    const samples = [mkSample(0, 0), mkSample(1, 10), mkSample(3, 30)];
+    expect(interpolateGhostDistance(samples, 0.5, 100, 1000)).toBeCloseTo(5, 5);
+    expect(interpolateGhostDistance(samples, 2.0, 100, 1000)).toBeCloseTo(20, 5);
+    expect(interpolateGhostDistance(samples, 2.0, 50, 1000)).toBeCloseTo(10, 5);
+    // Clamped to route length
+    expect(interpolateGhostDistance(samples, 10, 100, 25)).toBe(25);
+  });
+});
+
+describe('Route heading at finish line', () => {
+  it('preserves heading at the exact end of the route instead of snapping to 0', async () => {
+    const { processRawRoute, sampleRouteAtDistance } = await import('../src/engine/routeProcessor');
+    // Heading due East (+X, ~0 Z -> headingRad ≈ Math.PI / 2)
+    const route = processRawRoute(
+      [
+        { lat: 45.0, lon: -93.0, ele: 250 },
+        { lat: 45.0, lon: -92.99, ele: 250 },
+      ],
+      { id: 'east', name: 'East', region: 'Test', description: '', source: 'drawn' }
+    );
+    const mid = sampleRouteAtDistance(route, route.lengthM / 2);
+    const end = sampleRouteAtDistance(route, route.lengthM);
+    expect(end.finished).toBe(true);
+    expect(Math.abs(end.headingRad - mid.headingRad)).toBeLessThan(0.05);
+    expect(Math.abs(end.headingRad - Math.PI / 2)).toBeLessThan(0.05);
+  });
+});
+
+describe('Bluetooth connect cancellation', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps the simulator active if the user cancels the BLE picker', async () => {
+    if (!('window' in globalThis)) vi.stubGlobal('window', globalThis);
+    vi.stubGlobal('navigator', {
+      bluetooth: { requestDevice: async () => Promise.reject(new Error('User cancelled')) },
+    });
+    const { BluetoothManager } = await import('../src/ble/bluetooth');
+    const ble = new BluetoothManager();
+    try {
+      ble.startSimulator(55, 84);
+      await expect(ble.connectBridge()).rejects.toThrow('User cancelled');
+      expect(ble.simEnabled).toBe(true);
+      expect(ble.telemetry.bridgeConnected).toBe(true);
+    } finally {
+      ble.dispose();
+    }
+  });
 });

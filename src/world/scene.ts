@@ -272,10 +272,29 @@ export class HomeRoadsWorldRenderer {
     this.cinematic?.resize(w, h);
   }
 
+  private disposeObjectTree(root: THREE.Object3D, skipTextures?: Set<THREE.Texture>): void {
+    const disposeMaterial = (m: THREE.Material) => {
+      for (const value of Object.values(m)) {
+        if (value instanceof THREE.Texture && (!skipTextures || !skipTextures.has(value))) {
+          value.dispose();
+        }
+      }
+      m.dispose();
+    };
+    root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Sprite || obj instanceof THREE.Points) {
+        obj.geometry?.dispose();
+        if (Array.isArray(obj.material)) obj.material.forEach(disposeMaterial);
+        else if (obj.material) disposeMaterial(obj.material);
+      }
+    });
+  }
+
   public setRiderColor(hex: string): void {
     this.riderColor = hex;
     this.cinematic?.setRiderColor(hex);
     this.scene.remove(this.riderGroup);
+    this.disposeObjectTree(this.riderGroup);
     this.riderGroup = new THREE.Group();
     this.riderWheels = [];
     this.buildRiderAvatar(hex);
@@ -319,22 +338,10 @@ export class HomeRoadsWorldRenderer {
       this.roadDiffuseTex,
       this.roadNormalTex,
     ]);
-    const disposeMaterial = (m: THREE.Material) => {
-      for (const value of Object.values(m)) {
-        if (value instanceof THREE.Texture && !sharedTextures.has(value)) value.dispose();
-      }
-      m.dispose();
-    };
     while (this.worldGroup.children.length > 0) {
       const child = this.worldGroup.children[0];
       this.worldGroup.remove(child);
-      child.traverse((obj) => {
-        if (obj instanceof THREE.Mesh || obj instanceof THREE.Sprite) {
-          obj.geometry?.dispose();
-          if (Array.isArray(obj.material)) obj.material.forEach(disposeMaterial);
-          else if (obj.material) disposeMaterial(obj.material);
-        }
-      });
+      this.disposeObjectTree(child, sharedTextures);
     }
     this.cinematic?.dispose();
     this.cinematic = null;
@@ -905,6 +912,10 @@ export class HomeRoadsWorldRenderer {
       `,
       fragmentShader: `
         uniform float uTime;
+        uniform vec3 uDeepColor;
+        uniform vec3 uShallowColor;
+        uniform vec3 uSkyColor;
+        uniform vec3 uSunDir;
         varying vec3 vWorldPos;
 
         void main() {
@@ -912,14 +923,12 @@ export class HomeRoadsWorldRenderer {
           float w1 = sin(p.x * 1.6 + uTime * 1.4) * cos(p.y * 1.2 - uTime * 0.9);
           float w2 = sin((p.x + p.y) * 2.2 - uTime * 1.8);
           float wave = w1 * 0.65 + w2 * 0.35;
-          vec3 deepColor = vec3(0.05, 0.38, 0.62);
-          vec3 shallowColor = vec3(0.62, 0.86, 0.96);
-          vec3 body = mix(deepColor, shallowColor, 0.48 + wave * 0.16);
+          vec3 body = mix(uDeepColor, uShallowColor, 0.48 + wave * 0.16);
           vec3 N = normalize(vec3(w1 * 0.08, 1.0, w2 * 0.08));
           vec3 V = normalize(cameraPosition - vWorldPos);
           float fresnel = pow(1.0 - max(0.0, dot(N, V)), 2.2);
-          vec3 col = mix(body, vec3(0.82, 0.91, 0.97), clamp(fresnel, 0.0, 0.45));
-          vec3 sunDir = normalize(vec3(-0.45, 0.62, 0.4));
+          vec3 col = mix(body, uSkyColor, clamp(fresnel, 0.0, 0.45));
+          vec3 sunDir = normalize(uSunDir);
           vec3 H = normalize(sunDir + V);
           float spec = pow(max(0.0, dot(N, H)), 40.0);
           col += vec3(1.0, 0.98, 0.92) * spec * 0.75;
@@ -1365,6 +1374,8 @@ export class HomeRoadsWorldRenderer {
   }
 
   private buildRiderAvatar(jerseyHex: string): void {
+    // YXZ so heading (Y) is outer and grade pitch (X) tilts along the rider's forward axis.
+    this.riderGroup.rotation.order = 'YXZ';
     const frameMat = new THREE.MeshStandardMaterial({ color: 0x1e252b, roughness: 0.35, metalness: 0.7 });
     const tireMat = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.85 });
     const rimMat = new THREE.MeshStandardMaterial({ color: 0xd0d7de, roughness: 0.3, metalness: 0.8 });
@@ -1603,11 +1614,12 @@ export class HomeRoadsWorldRenderer {
       this.ghostGroup.visible = false;
     }
 
+    const sunDir = this.skyUniforms.uSunDir.value;
     this.sunLight.target.position.copy(this.riderGroup.position);
     this.sunLight.position.set(
-      this.riderGroup.position.x + 110,
-      this.riderGroup.position.y + 150,
-      this.riderGroup.position.z + 90
+      this.riderGroup.position.x + sunDir.x * 220,
+      this.riderGroup.position.y + Math.max(40, sunDir.y * 220),
+      this.riderGroup.position.z + sunDir.z * 220
     );
 
     const fwdX = Math.sin(s.headingRad);
@@ -1663,6 +1675,7 @@ export class HomeRoadsWorldRenderer {
         let px = attr.getX(i) + Math.sin(i + py) * 0.7 * dt;
         if (py < -2) py = 36;
         if (px > 45) px = -45;
+        else if (px < -45) px = 45;
         attr.setXY(i, px, py);
       }
       attr.needsUpdate = true;
@@ -1672,6 +1685,11 @@ export class HomeRoadsWorldRenderer {
   public dispose(): void {
     this.resizeObserver.disconnect();
     this.cinematic?.dispose();
+    this.disposeObjectTree(this.worldGroup);
+    this.disposeObjectTree(this.riderGroup);
+    this.disposeObjectTree(this.ghostGroup);
+    this.disposeObjectTree(this.skyDome);
+    if (this.snowPoints) this.disposeObjectTree(this.snowPoints);
     Object.values(this.facadeTextures).forEach((t) => t.dispose());
     this.facadeBumpTex.dispose();
     this.roadDiffuseTex.dispose();

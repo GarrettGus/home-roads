@@ -141,6 +141,8 @@ interface WebBluetoothRemoteGATTCharacteristic extends EventTarget {
 export class BluetoothManager {
   private listeners = new Set<TelemetryListener>();
   private bridgeDevice: WebBluetoothDevice | null = null;
+  private bridgeChar: WebBluetoothRemoteGATTCharacteristic | null = null;
+  private bridgeCharHandler: ((ev: Event) => void) | null = null;
   private hrDevice: WebBluetoothDevice | null = null;
 
   private reconnectAttempt = 0;
@@ -330,7 +332,6 @@ export class BluetoothManager {
         'Web Bluetooth is unavailable in this browser (use Chrome/Edge on Mac, or the Capacitor iPad shell).'
       );
     }
-    this.stopSimulator();
     const bt = (navigator as unknown as { bluetooth: { requestDevice(opts: unknown): Promise<WebBluetoothDevice> } }).bluetooth;
 
     const device = await bt.requestDevice({
@@ -346,6 +347,8 @@ export class BluetoothManager {
       ],
     });
 
+    this.stopSimulator();
+    this.disconnectBridge();
     this.bridgeDevice = device;
     this.reconnectAttempt = 0;
     this.lastCrankRevs = null;
@@ -357,8 +360,17 @@ export class BluetoothManager {
     return device.name || 'Peloton ESP32 Bridge';
   }
 
+  private detachBridgeChar(): void {
+    if (this.bridgeChar && this.bridgeCharHandler) {
+      this.bridgeChar.removeEventListener('characteristicvaluechanged', this.bridgeCharHandler);
+    }
+    this.bridgeChar = null;
+    this.bridgeCharHandler = null;
+  }
+
   private async attachBridgeGatt(device: WebBluetoothDevice): Promise<void> {
     if (!device.gatt) throw new Error('Selected device has no GATT server.');
+    this.detachBridgeChar();
     const server = await device.gatt.connect();
 
     // Read Device Information firmware version (0x180A / 0x2A26) if available
@@ -376,7 +388,7 @@ export class BluetoothManager {
     try {
       const ftms = await server.getPrimaryService(BLE_UUIDS.FTMS_SERVICE);
       const bikeData = await ftms.getCharacteristic(BLE_UUIDS.FTMS_INDOOR_BIKE_DATA);
-      bikeData.addEventListener('characteristicvaluechanged', (ev: Event) => {
+      const onFtmsData = (ev: Event) => {
         const dv = (ev.target as WebBluetoothRemoteGATTCharacteristic).value;
         if (!dv) return;
         const pkt = decodeFtmsIndoorBikeData(dv);
@@ -399,7 +411,10 @@ export class BluetoothManager {
         }
         this.telemetry.stale = false;
         this.emit();
-      });
+      };
+      this.bridgeChar = bikeData;
+      this.bridgeCharHandler = onFtmsData;
+      bikeData.addEventListener('characteristicvaluechanged', onFtmsData);
       await bikeData.startNotifications();
 
       // Read-only Feature check (never write to 0x2AD9)
@@ -417,12 +432,13 @@ export class BluetoothManager {
       this.emit();
       return;
     } catch {
+      this.detachBridgeChar();
       // Fall back to Cycling Power Service (0x1818 / 0x2A63)
     }
 
     const cpSvc = await server.getPrimaryService(BLE_UUIDS.CYCLING_POWER_SERVICE);
     const cpMeas = await cpSvc.getCharacteristic(BLE_UUIDS.CYCLING_POWER_MEAS);
-    cpMeas.addEventListener('characteristicvaluechanged', (ev: Event) => {
+    const onCpData = (ev: Event) => {
       const dv = (ev.target as WebBluetoothRemoteGATTCharacteristic).value;
       if (!dv || dv.byteLength < 4) return;
       const flags = dv.getUint16(0, true);
@@ -462,7 +478,10 @@ export class BluetoothManager {
       }
       this.telemetry.stale = false;
       this.emit();
-    });
+    };
+    this.bridgeChar = cpMeas;
+    this.bridgeCharHandler = onCpData;
+    cpMeas.addEventListener('characteristicvaluechanged', onCpData);
     await cpMeas.startNotifications();
 
     this.telemetry.bridgeConnected = true;
@@ -512,7 +531,11 @@ export class BluetoothManager {
       filters: [{ services: [BLE_UUIDS.HEART_RATE_SERVICE] }],
     });
 
+    const prevHr = this.hrDevice;
     this.hrDevice = device;
+    if (prevHr && prevHr !== device && prevHr.gatt?.connected) {
+      prevHr.gatt.disconnect();
+    }
     device.addEventListener('gattserverdisconnected', () => {
       if (this.hrDevice !== device) return;
       this.hrDevice = null;
@@ -548,6 +571,7 @@ export class BluetoothManager {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.detachBridgeChar();
     const device = this.bridgeDevice;
     this.bridgeDevice = null;
     if (device?.gatt?.connected) {

@@ -244,10 +244,15 @@ export function sampleRouteAtDistance(
   const lon = p0.lon + (p1.lon - p0.lon) * t;
   const grade = p0.grade + (p1.grade - p0.grade) * t;
 
-  // Look slightly ahead for smooth camera heading
+  // Look slightly ahead for smooth camera heading; at the end of the route, look back
   const aheadIdx = Math.min(pts.length - 1, lo + 2);
-  const dx = pts[aheadIdx].x - p0.x;
-  const dz = pts[aheadIdx].z - p0.z;
+  let dx = pts[aheadIdx].x - p0.x;
+  let dz = pts[aheadIdx].z - p0.z;
+  if (Math.hypot(dx, dz) < 1e-6 && lo > 0) {
+    const behindIdx = Math.max(0, lo - 2);
+    dx = p0.x - pts[behindIdx].x;
+    dz = p0.z - pts[behindIdx].z;
+  }
   const headingRad = Math.atan2(dx, dz);
 
   return {

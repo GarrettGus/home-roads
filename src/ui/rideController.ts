@@ -22,6 +22,7 @@ import {
   stepPhysics,
 } from '../engine/physics';
 import { sampleRouteAtDistance } from '../engine/routeProcessor';
+import { interpolateGhostDistance } from '../engine/ghost';
 import { getHrZone, getPowerZone, suggestFtpFromTest } from '../engine/zones';
 import { LearnedResistanceMap } from '../engine/resistanceMap';
 import { ActiveRideCheckpoint, localStore } from '../storage/db';
@@ -136,6 +137,7 @@ export class RideController {
   }
 
   public startPreviewFlyThrough(route: Route, bake: WorldBake, settings: AppSettings): void {
+    this.stopLoop();
     this.route = route;
     this.settings = { ...settings };
     this.isFlyThroughOnly = true;
@@ -155,6 +157,7 @@ export class RideController {
   }
 
   public startRide(opts: RideLaunchOptions): void {
+    this.stopLoop();
     this.profile = opts.profile;
     this.route = opts.route;
     this.workout = opts.workout;
@@ -246,19 +249,29 @@ export class RideController {
       const next = order[(order.indexOf(this.settings.weather) + 1) % order.length];
       this.setWeather(next);
     } else if (e.key.toLowerCase() === 'p') {
-      this.manualPause = !this.manualPause;
+      this.toggleManualPause();
     }
+  }
+
+  private toggleManualPause(): void {
+    this.manualPause = !this.manualPause;
+    const btn = this.hudEl.querySelector('#hud-pause-btn');
+    if (btn) btn.textContent = this.manualPause ? 'Resume' : 'Pause';
   }
 
   private setCamera(mode: CameraMode): void {
     this.settings.cameraMode = mode;
     this.renderer?.setCameraMode(mode);
+    const btn = this.hudEl.querySelector('#hud-cam-btn');
+    if (btn) btn.textContent = this.profile?.kidMode ? `Camera: ${mode}` : `Cam: ${mode}`;
     this.onSettingsChangedCb?.(this.settings);
   }
 
   private setWeather(w: WeatherPreset): void {
     this.settings.weather = w;
     this.renderer?.setEnvironment(this.settings.weather, this.settings.timeOfDay);
+    const btn = this.hudEl.querySelector('#hud-weather-btn');
+    if (btn) btn.textContent = this.profile?.kidMode ? `Weather: ${w}` : w;
     this.onSettingsChangedCb?.(this.settings);
   }
 
@@ -270,17 +283,12 @@ export class RideController {
 
   private getGhostDistanceM(): number | null {
     if (!this.ghost.enabled) return null;
-    const handicap = Math.max(0.3, Math.min(1.5, this.ghost.handicapPct / 100));
-
-    if (this.ghostRide && this.ghostRide.samples.length > 0) {
-      const scaledT = this.elapsedActiveSec * handicap;
-      const idx = Math.min(this.ghostRide.samples.length - 1, Math.floor(scaledT));
-      return Math.min(this.route.lengthM, this.ghostRide.samples[idx].distanceM);
-    }
-
-    // Synthetic pacer fallback (e.g. Dad's steady 16 mph pace scaled by handicap)
-    const baseSpeedMps = 7.15 * handicap;
-    return Math.min(this.route.lengthM, this.elapsedActiveSec * baseSpeedMps);
+    return interpolateGhostDistance(
+      this.ghostRide?.samples ?? [],
+      this.elapsedActiveSec,
+      this.ghost.handicapPct,
+      this.route.lengthM
+    );
   }
 
   private getCurrentWorkoutStep() {
@@ -703,21 +711,18 @@ export class RideController {
     this.hudEl.querySelector('#hud-finish-btn')?.addEventListener('click', () => {
       void this.finishRide(false);
     });
-    this.hudEl.querySelector('#hud-pause-btn')?.addEventListener('click', (e) => {
-      this.manualPause = !this.manualPause;
-      (e.currentTarget as HTMLElement).textContent = this.manualPause ? 'Resume' : 'Pause';
+    this.hudEl.querySelector('#hud-pause-btn')?.addEventListener('click', () => {
+      this.toggleManualPause();
     });
-    this.hudEl.querySelector('#hud-cam-btn')?.addEventListener('click', (e) => {
+    this.hudEl.querySelector('#hud-cam-btn')?.addEventListener('click', () => {
       const order: CameraMode[] = ['chase', 'cockpit', 'scenic'];
       const next = order[(order.indexOf(this.settings.cameraMode) + 1) % order.length];
       this.setCamera(next);
-      (e.currentTarget as HTMLElement).textContent = `Cam: ${next}`;
     });
-    this.hudEl.querySelector('#hud-weather-btn')?.addEventListener('click', (e) => {
+    this.hudEl.querySelector('#hud-weather-btn')?.addEventListener('click', () => {
       const order: WeatherPreset[] = ['clear', 'october', 'snow'];
       const next = order[(order.indexOf(this.settings.weather) + 1) % order.length];
       this.setWeather(next);
-      (e.currentTarget as HTMLElement).textContent = next;
     });
     this.hudEl.querySelector('#hud-timeofday-btn')?.addEventListener('click', (e) => {
       const order: TimeOfDayPreset[] = ['morning', 'midday', 'golden', 'dusk', 'night'];

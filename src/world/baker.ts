@@ -123,29 +123,33 @@ function pointInPolygon(px: number, pz: number, poly: number[]): boolean {
  */
 async function fetchTerrariumTile(z: number, x: number, y: number): Promise<Float32Array | null> {
   const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5500);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5500);
     const resp = await fetch(url, { mode: 'cors', signal: ctrl.signal });
-    clearTimeout(timer);
     if (!resp.ok) return null;
     const blob = await resp.blob();
     const bitmap = await createImageBitmap(blob);
-    const canvas = document.createElement('canvas');
-    canvas.width = 256;
-    canvas.height = 256;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.drawImage(bitmap, 0, 0, 256, 256);
-    bitmap.close();
-    const img = ctx.getImageData(0, 0, 256, 256).data;
-    const out = new Float32Array(256 * 256);
-    for (let i = 0; i < 256 * 256; i++) {
-      out[i] = img[i * 4] * 256 + img[i * 4 + 1] + img[i * 4 + 2] / 256 - 32768;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 256;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0, 256, 256);
+      const img = ctx.getImageData(0, 0, 256, 256).data;
+      const out = new Float32Array(256 * 256);
+      for (let i = 0; i < 256 * 256; i++) {
+        out[i] = img[i * 4] * 256 + img[i * 4 + 1] + img[i * 4 + 2] / 256 - 32768;
+      }
+      return out;
+    } finally {
+      bitmap.close();
     }
-    return out;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -192,17 +196,18 @@ async function stitchSatelliteTexture(
       const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${ty}/${tx}`;
       jobs.push(
         (async () => {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 5500);
           try {
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 5500);
             const resp = await fetch(url, { mode: 'cors', signal: ctrl.signal });
-            clearTimeout(timer);
             if (!resp.ok) return { tx, ty, bmp: null };
             const blob = await resp.blob();
             const bmp = await createImageBitmap(blob);
             return { tx, ty, bmp };
           } catch {
             return { tx, ty, bmp: null };
+          } finally {
+            clearTimeout(timer);
           }
         })()
       );
@@ -219,13 +224,16 @@ async function stitchSatelliteTexture(
   stitch.width = stitchW;
   stitch.height = stitchH;
   const sctx = stitch.getContext('2d');
-  if (!sctx) return undefined;
-  sctx.fillStyle = '#3d523a';
-  sctx.fillRect(0, 0, stitchW, stitchH);
+  try {
+    if (!sctx) return undefined;
+    sctx.fillStyle = '#3d523a';
+    sctx.fillRect(0, 0, stitchW, stitchH);
 
-  for (const r of loaded) {
-    sctx.drawImage(r.bmp!, (r.tx - minTx) * 256, (r.ty - minTy) * 256, 256, 256);
-    r.bmp!.close();
+    for (const r of loaded) {
+      sctx.drawImage(r.bmp!, (r.tx - minTx) * 256, (r.ty - minTy) * 256, 256, 256);
+    }
+  } finally {
+    for (const r of loaded) r.bmp?.close();
   }
 
   const cropX = (tl.fx - minTx) * 256;
@@ -712,8 +720,10 @@ export async function bakeWorldForRoute(
     const br = latLonToTile(bbox.south, bbox.east, z);
     const tileCache = new Map<string, Float32Array>();
     const fetches: Array<Promise<void>> = [];
-    for (let tx = tl.x; tx <= Math.min(br.x, tl.x + 1); tx++) {
-      for (let ty = tl.y; ty <= Math.min(br.y, tl.y + 1); ty++) {
+    const maxTx = Math.min(br.x, tl.x + 3);
+    const maxTy = Math.min(br.y, tl.y + 3);
+    for (let tx = tl.x; tx <= maxTx; tx++) {
+      for (let ty = tl.y; ty <= maxTy; ty++) {
         fetches.push(
           fetchTerrariumTile(z, tx, ty).then((h) => {
             if (h) tileCache.set(`${tx}:${ty}`, h);
@@ -865,15 +875,10 @@ export async function bakeWorldForRoute(
     for (const w of osmPack.water) {
       if (w.c.length < 3) continue;
       const poly: number[] = [];
-      let sumX = 0, sumZ = 0;
       for (const [lat, lon] of w.c) {
         const xz = latLonToLocalXZ(lat, lon, route.originLat, route.originLon);
         poly.push(Number(xz.x.toFixed(1)), Number(xz.z.toFixed(1)));
-        sumX += xz.x;
-        sumZ += xz.z;
       }
-      const cx = sumX / w.c.length;
-      const cz = sumZ / w.c.length;
       water.push({
         polygon: poly,
         elevationY: Number(waterSheetY(terrain, poly).toFixed(2)),
@@ -985,6 +990,7 @@ export async function bakeWorldForRoute(
   }
 
   // Ensure Alpine evergreen forest & roadside street lamps are always rich even in rural Mt. Hood
+  const sparseOsmTrees = trees.length < 320;
   for (let idx = 4; idx < pts.length - 4; idx += 4) {
     const p = pts[idx];
     const next = pts[Math.min(pts.length - 1, idx + 2)];
@@ -997,16 +1003,18 @@ export async function bakeWorldForRoute(
       const side = idx % 16 === 0 ? 1 : -1;
       const lx = p.x + rx * side * 6.0;
       const lz = p.z + rz * side * 6.0;
-      lamps.push({
-        x: Number(lx.toFixed(1)),
-        y: Number(sampleTerrainHeight(terrain, lx, lz).toFixed(2)),
-        z: Number(lz.toFixed(1)),
-        rotationY: roadAngle + (side > 0 ? Math.PI / 2 : -Math.PI / 2),
-      });
+      if (!pointOverlapsWater(lx, lz, waterPolys, 1.5)) {
+        lamps.push({
+          x: Number(lx.toFixed(1)),
+          y: Number(sampleTerrainHeight(terrain, lx, lz).toFixed(2)),
+          z: Number(lz.toFixed(1)),
+          rotationY: roadAngle + (side > 0 ? Math.PI / 2 : -Math.PI / 2),
+        });
+      }
     }
 
     // Add alpine evergreens or light boulevard trees if OSM had sparse tree nodes
-    if (trees.length < 320 && !p.isBridge) {
+    if (sparseOsmTrees && !p.isBridge && trees.length < 950) {
       const count = route.theme === 'alpine' ? 4 : 1;
       for (let t = 0; t < count && trees.length < 950; t++) {
         const side = rand() > 0.5 ? 1 : -1;

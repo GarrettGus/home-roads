@@ -77,6 +77,7 @@ class HomeRoadsApp {
 
   private bakingProgress: BakeProgress | null = null;
   private bakesInFlight = new Map<string, Promise<WorldBake>>();
+  private launchingRide = false;
   private pendingCheckpoint: ActiveRideCheckpoint | null = null;
   private lastRideFinish: RideFinishResult | null = null;
   private showCreditsModal = false;
@@ -295,44 +296,50 @@ class HomeRoadsApp {
   }
 
   private async launchRide(resume?: ActiveRideCheckpoint): Promise<void> {
-    const route = resume
-      ? this.routes.find((r) => r.id === resume.routeId) || this.selectedRoute
-      : this.selectedRoute;
-    const profile = resume
-      ? this.profiles.find((p) => p.id === resume.profileId) || this.activeProfile
-      : this.activeProfile;
-    const workout = resume?.workoutId
-      ? this.workouts.find((w) => w.id === resume.workoutId) || this.selectedWorkout
-      : this.selectedWorkout;
-
-    // Auto-start desk simulator if no BLE bridge is connected yet so user can pedal immediately!
-    if (!this.telemetry.bridgeConnected) {
-      this.ble.startSimulator(profile.kidMode ? 35 : 55, profile.kidMode ? 76 : 84);
-      this.toast('Started built-in Peloton Bridge Simulator (pair real BLE bridge anytime in Pre-Ride).');
-    }
-
-    let bake: WorldBake;
+    if (this.launchingRide) return;
+    this.launchingRide = true;
     try {
-      bake = await this.ensureBaked(route, 'curated-offline');
-    } catch {
-      return; // runBake already told the rider
+      const route = resume
+        ? this.routes.find((r) => r.id === resume.routeId) || this.selectedRoute
+        : this.selectedRoute;
+      const profile = resume
+        ? this.profiles.find((p) => p.id === resume.profileId) || this.activeProfile
+        : this.activeProfile;
+      const workout = resume?.workoutId
+        ? this.workouts.find((w) => w.id === resume.workoutId) || this.selectedWorkout
+        : this.selectedWorkout;
+
+      // Auto-start desk simulator if no BLE bridge is connected yet so user can pedal immediately!
+      if (!this.telemetry.bridgeConnected) {
+        this.ble.startSimulator(profile.kidMode ? 35 : 55, profile.kidMode ? 76 : 84);
+        this.toast('Started built-in Peloton Bridge Simulator (pair real BLE bridge anytime in Pre-Ride).');
+      }
+
+      let bake: WorldBake;
+      try {
+        bake = await this.ensureBaked(route, 'curated-offline');
+      } catch {
+        return; // runBake already told the rider
+      }
+
+      // Pick ghost source ride if enabled (null: steady pacer)
+      const ghostSourceRide = this.ghostConfig.enabled
+        ? pickGhostRide(this.rides, this.profiles, route.id, profile.id, this.ghostConfig.source)
+        : null;
+
+      this.rideController.startRide({
+        profile,
+        route,
+        bake,
+        workout: profile.kidMode ? this.workouts[0] : workout,
+        ghost: this.ghostConfig,
+        ghostSourceRide,
+        settings: this.settings,
+        resumeCheckpoint: resume,
+      });
+    } finally {
+      this.launchingRide = false;
     }
-
-    // Pick ghost source ride if enabled (null: steady pacer)
-    const ghostSourceRide = this.ghostConfig.enabled
-      ? pickGhostRide(this.rides, this.profiles, route.id, profile.id, this.ghostConfig.source)
-      : null;
-
-    this.rideController.startRide({
-      profile,
-      route,
-      bake,
-      workout: profile.kidMode ? this.workouts[0] : workout,
-      ghost: this.ghostConfig,
-      ghostSourceRide,
-      settings: this.settings,
-      resumeCheckpoint: resume,
-    });
   }
 
   private render(): void {
@@ -357,7 +364,7 @@ class HomeRoadsApp {
     shell.innerHTML = `
       <header class="topbar">
         <div class="brand">
-          <img src="/icon.svg" alt="Home Roads" class="brand-mark" />
+          <img src="${import.meta.env.BASE_URL}icon.svg" alt="Home Roads" class="brand-mark" />
           <div>
             <div class="brand-title">Home Roads</div>
             <div class="brand-sub">Local-first 3D OSM Indoor Cycling</div>
@@ -806,7 +813,8 @@ class HomeRoadsApp {
       .join('');
 
     const totalPwSec = Object.values(summary.powerZoneSeconds).reduce((a, b) => a + b, 0) || 1;
-    const pwBars = DEFAULT_POWER_ZONES.map((z) => {
+    const powerZones = p.powerZones && p.powerZones.length > 0 ? p.powerZones : DEFAULT_POWER_ZONES;
+    const pwBars = powerZones.map((z) => {
       const sec = summary.powerZoneSeconds[z.zone] || 0;
       const pct = Math.round((sec / totalPwSec) * 100);
       return `
@@ -1158,11 +1166,6 @@ class HomeRoadsApp {
         void this.launchRide();
       });
 
-      shell.querySelector('#bake-offline-btn')?.addEventListener('click', () => {
-        this.bakes.delete(this.selectedRoute.id);
-        this.bakeInBackground(this.selectedRoute, 'curated-offline');
-      });
-
       shell.querySelector('#bake-live-btn')?.addEventListener('click', () => {
         this.bakeInBackground(this.selectedRoute, 'live-osm');
       });
@@ -1484,6 +1487,27 @@ class HomeRoadsApp {
     const t = this.telemetry;
     const now = Date.now();
 
+    const bridgeBadge = document.querySelector('#sig-bridge-badge');
+    if (bridgeBadge) {
+      bridgeBadge.className = `badge ${t.bridgeConnected ? 'badge-sage' : ''}`;
+      bridgeBadge.textContent = `Bridge: ${
+        t.bridgeConnected
+          ? t.bridgeSource.toUpperCase()
+          : t.reconnecting
+          ? 'Reconnecting…'
+          : 'Disconnected'
+      }`;
+    }
+    const fwBadge = document.querySelector('#sig-fw-badge');
+    if (fwBadge) {
+      fwBadge.textContent = `Firmware: ${t.bridgeFirmware || '—'}`;
+    }
+    const hrBadge = document.querySelector('#sig-hr-badge');
+    if (hrBadge) {
+      hrBadge.className = `badge ${t.hrConnected ? 'badge-sky' : ''}`;
+      hrBadge.textContent = `HR: ${t.hrConnected ? t.hrSource : 'Not paired'}`;
+    }
+
     const setSignal = (valId: string, ageId: string, valText: string, lastAt: number | null) => {
       const vEl = document.querySelector(`#${valId}`);
       const aEl = document.querySelector(`#${ageId}`);
@@ -1637,7 +1661,7 @@ class HomeRoadsApp {
     ];
     for (const d of demos) await localStore.saveRide(d);
     this.rides = await localStore.getRides();
-    this.toast('Loaded sample week for Garrett so you can inspect weekly deltas & FIT export.');
+    this.toast(`Loaded sample week for ${p.name} so you can inspect weekly deltas & FIT export.`);
     this.render();
   }
 
@@ -1780,7 +1804,8 @@ class HomeRoadsApp {
       });
       modalRoot.querySelector('#apply-ftp-btn')?.addEventListener('click', async () => {
         if (!suggestedFtpW) return;
-        const prof = { ...this.activeProfile, ftpW: suggestedFtpW };
+        const targetProfile = this.profiles.find((x) => x.id === ride.profileId) || this.activeProfile;
+        const prof = { ...targetProfile, ftpW: suggestedFtpW };
         await localStore.saveProfile(prof);
         this.profiles = await localStore.getProfiles();
         this.toast(`Updated ${prof.name}'s FTP to ${suggestedFtpW} W!`);

@@ -1,8 +1,47 @@
-import { GhostConfig, Profile, Ride } from '../types';
+import { GhostConfig, Profile, Ride, RideSample } from '../types';
 
 /** Rides made by "Load sample week": 20 samples standing in for 30 minutes. */
 export function isDemoRide(ride: Ride): boolean {
   return ride.id.startsWith('demo-');
+}
+
+/**
+ * Interpolates a ghost rider's distance smoothly between recorded 1 Hz samples
+ * using each sample's timestamp `t`, scaled by `handicapPct`.
+ */
+export function interpolateGhostDistance(
+  samples: RideSample[],
+  elapsedSec: number,
+  handicapPct: number,
+  routeLengthM: number
+): number {
+  const handicap = Math.max(0.3, Math.min(1.5, handicapPct / 100));
+  if (samples.length === 0) {
+    return Math.min(routeLengthM, Math.max(0, elapsedSec) * 7.15 * handicap);
+  }
+  const targetT = Math.max(0, elapsedSec * handicap);
+  if (targetT <= samples[0].t) {
+    return Math.min(routeLengthM, samples[0].distanceM);
+  }
+  const last = samples[samples.length - 1];
+  if (targetT >= last.t) {
+    return Math.min(routeLengthM, last.distanceM);
+  }
+
+  // Binary search for the bracketing interval [lo, lo + 1]
+  let lo = 0;
+  let hi = samples.length - 1;
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid].t <= targetT) lo = mid;
+    else hi = mid;
+  }
+  const s0 = samples[lo];
+  const s1 = samples[lo + 1];
+  const dt = s1.t - s0.t;
+  const frac = dt > 0 ? Math.max(0, Math.min(1, (targetT - s0.t) / dt)) : 0;
+  const dist = s0.distanceM + (s1.distanceM - s0.distanceM) * frac;
+  return Math.min(routeLengthM, dist);
 }
 
 /**

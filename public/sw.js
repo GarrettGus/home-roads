@@ -21,10 +21,12 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-function cachePut(req, res) {
+function cachePut(event, req, res) {
   if (res.ok && res.type === 'basic') {
     const copy = res.clone();
-    caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+    event.waitUntil(
+      caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {})
+    );
   }
   return res;
 }
@@ -41,7 +43,7 @@ self.addEventListener('fetch', (event) => {
   if (req.mode === 'navigate') {
     event.respondWith(
       fetch(req)
-        .then((res) => cachePut(req, res))
+        .then((res) => cachePut(event, req, res))
         .catch(() =>
           caches.match(req).then((cached) => cached || caches.match(SHELL_URLS[1]))
         )
@@ -53,7 +55,7 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     caches.match(req).then((cached) => {
       const network = fetch(req)
-        .then((res) => cachePut(req, res))
+        .then((res) => cachePut(event, req, res))
         .catch(() => cached);
       return cached || network;
     })
