@@ -1,8 +1,9 @@
-import { BadgeDef, Profile, Ride, Route, Workout, WorkoutStep } from '../types';
-import { processRawRoute, RawWaypoint } from '../engine/routeProcessor';
+import { BadgeDef, CinematicWorldId, Profile, Ride, Route, Workout, WorkoutStep } from '../types';
+import { localXZToLatLon, processRawRoute, RawWaypoint } from '../engine/routeProcessor';
 import { startOfWeekMonday } from '../engine/zones';
 // Single source for the curated routes' waypoints; scripts/fetch-corridor-osm.mjs reads it too.
 import PRESET_WAYPOINTS_JSON from './preset-waypoints.json';
+import { CINEMATIC_DATA } from './cinematic';
 
 const PRESET_WAYPOINTS = PRESET_WAYPOINTS_JSON as Record<string, { summary: string; waypoints: RawWaypoint[] }>;
 
@@ -126,12 +127,31 @@ export const DEFAULT_WORKOUTS: Workout[] = [
 ];
 
 /**
+ * An invented route. The app stores routes as lat/lon, so these are pinned to empty
+ * ocean, where no map data can be mistaken for them.
+ */
+function cinematicRoute(id: CinematicWorldId, origin: { lat: number; lon: number }, meta: Pick<Route, 'name' | 'region' | 'description' | 'finishLandmark' | 'theme'>): Route {
+  const { road, bridges } = CINEMATIC_DATA[id];
+  const raw: RawWaypoint[] = [];
+  for (let i = 0; i < road.length / 3; i++) {
+    raw.push({
+      ...localXZToLatLon(road[i * 3], road[i * 3 + 1], origin.lat, origin.lon),
+      ele: road[i * 3 + 2],
+      isBridge: bridges.some(([a, b]) => i >= a && i <= b),
+    });
+  }
+  // The road line is already evenly spaced: keep every point.
+  return processRawRoute(raw, { id, source: 'preset', cinematic: id, ...meta }, 4);
+}
+
+/**
  * Curated real-world routes tailored directly to the Home Roads spec:
  * - Saint Anthony 8-mile commute (Minnesota)
  * - Saint Anthony Park & School Loop (Kid route)
  * - Boston Charles River & Back Bay
  * - Manasquan Coastal Loop (New Jersey)
  * - Oregon Cascade Ski Road (Mt. Hood approach)
+ * plus two invented places: Aurelia Pass and Celestra Coast.
  */
 export function buildPresetRoutes(): Route[] {
   // 1. Saint Anthony 8-Mile Commute (Saint Anthony Village -> St. Anthony Pkwy -> Mississippi River -> Downtown Minneapolis)
@@ -196,6 +216,20 @@ export function buildPresetRoutes(): Route[] {
       source: 'preset',
       finishLandmark: 'Timberline Alpine Lodge',
       theme: 'alpine',
+    }),
+    cinematicRoute('aurelia-pass', { lat: 46.8, lon: -38.2 }, {
+      name: 'Aurelia Pass',
+      region: 'Imagined world · Alpine lake',
+      description: 'Golden aspens along a mirror lake, a stone viaduct over the water, then hairpins to a balcony road beneath snow peaks.',
+      finishLandmark: 'The Aurelia Refuge',
+      theme: 'alpine',
+    }),
+    cinematicRoute('celestra-coast', { lat: 30.2, lon: -128.6 }, {
+      name: 'Celestra Coast',
+      region: 'Imagined world · Ocean cliffs',
+      description: 'A cliff road above turquoise coves and sea stacks, over a great arch bridge and past a beach village to the lighthouse.',
+      finishLandmark: 'Celestra Light',
+      theme: 'coastal',
     }),
   ];
 }

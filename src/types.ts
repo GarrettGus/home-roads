@@ -55,6 +55,8 @@ export interface RoutePoint {
   isTunnel?: boolean;
 }
 
+export type CinematicWorldId = 'aurelia-pass' | 'celestra-coast';
+
 export interface Route {
   id: string;
   name: string;
@@ -69,6 +71,8 @@ export interface Route {
   kidFriendly?: boolean;
   finishLandmark?: string;
   theme?: 'midwest' | 'boston' | 'coastal' | 'alpine';
+  /** Set on invented routes: they have their own hand-made world instead of a map bake. */
+  cinematic?: CinematicWorldId;
   createdAt: string;
 }
 
