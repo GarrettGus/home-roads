@@ -14,7 +14,13 @@ export interface StravaUploadResult {
   ok: boolean;
   activityId?: number;
   pending?: boolean;
+  unauthorized?: boolean;
   message: string;
+}
+
+export function stravaUnauthorizedMessage(status: number, detail?: string | null): string {
+  const suffix = detail ? `: ${detail}` : '';
+  return `Strava HTTP ${status}${suffix}. The access token was rejected or has expired.`;
 }
 
 /**
@@ -78,6 +84,13 @@ export async function uploadFitToStrava(
   const postedBody = await readUploadBody(posted);
   if (!posted.ok) {
     const detail = postedBody.error || postedBody.status;
+    if (posted.status === 401) {
+      return {
+        ok: false,
+        unauthorized: true,
+        message: stravaUnauthorizedMessage(posted.status, detail),
+      };
+    }
     return {
       ok: false,
       message: detail ? `Strava HTTP ${posted.status}: ${detail}` : `Strava HTTP ${posted.status}`,
@@ -107,6 +120,13 @@ export async function uploadFitToStrava(
     const body = await readUploadBody(polled);
     if (!polled.ok) {
       const detail = body.error || body.status;
+      if (polled.status === 401) {
+        return {
+          ok: false,
+          unauthorized: true,
+          message: stravaUnauthorizedMessage(polled.status, detail),
+        };
+      }
       return {
         ok: false,
         message: detail

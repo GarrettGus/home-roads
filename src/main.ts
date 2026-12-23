@@ -28,6 +28,17 @@ import {
 } from './engine/fitCodec';
 import { uploadFitToStrava } from './engine/stravaUpload';
 import {
+  clearStravaOAuthReturnFromUrl,
+  consumeStravaOAuthReturn,
+  disconnectStravaOAuth,
+  fetchStravaOAuthStatus,
+  manualTokenRejectedMessage,
+  stravaApiUrl,
+  stravaOAuthErrorMessage,
+  uploadFitViaStravaSession,
+  type StravaOAuthStatus,
+} from './engine/stravaAuth';
+import {
   buildFrielHrZones,
   computeWeeklySummary,
   DEFAULT_POWER_ZONES,
@@ -65,6 +76,12 @@ class HomeRoadsApp {
   private rides: Ride[] = [];
   private workouts: Workout[] = [];
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
+  private stravaOAuth: StravaOAuthStatus = {
+    configured: false,
+    connected: false,
+    athleteName: null,
+    expiresAt: null,
+  };
 
   private selectedRouteId = 'st-anthony-commute';
   private selectedWorkoutId = 'free-ride';
@@ -147,6 +164,14 @@ class HomeRoadsApp {
     }
 
     this.pendingCheckpoint = await localStore.loadActiveRideCheckpoint();
+    this.stravaOAuth = await fetchStravaOAuthStatus();
+    const oauthReturn = consumeStravaOAuthReturn();
+    if (oauthReturn) {
+      clearStravaOAuthReturnFromUrl();
+      if (oauthReturn.kind === 'connected') {
+        this.stravaOAuth = await fetchStravaOAuthStatus();
+      }
+    }
 
     // Create shell + persistent 3D ride stage
     this.root.innerHTML = `
@@ -206,6 +231,12 @@ class HomeRoadsApp {
     }, 500);
 
     this.render();
+    if (oauthReturn?.kind === 'connected' && this.stravaOAuth.connected) {
+      const who = this.stravaOAuth.athleteName ? ` as ${this.stravaOAuth.athleteName}` : '';
+      this.toast(`Connected to Strava${who}. Access tokens refresh automatically.`);
+    } else if (oauthReturn?.kind === 'error') {
+      this.toast(stravaOAuthErrorMessage(oauthReturn.reason));
+    }
 
     // Pre-bake the default route (real OSM + Esri Satellite + AWS Terrarium) in the
     // background, so the first visit shows the app instead of a blank page while
@@ -1133,10 +1164,7 @@ class HomeRoadsApp {
             <span><strong>Double-Recording Guard:</strong> My Garmin Connect already auto-syncs to Strava (warn before uploading from Home Roads to avoid duplicates).</span>
           </label>
 
-          <div class="field">
-            <label for="setting-strava-token">Optional Local Strava Access Token (stays in device IndexedDB)</label>
-            <input id="setting-strava-token" type="password" class="input mono" placeholder="Paste personal Strava OAuth token (optional)" value="${escapeHtml(this.settings.stravaAccessToken)}" />
-          </div>
+          ${this.renderStravaSyncHtml()}
 
           <button class="btn btn-sm btn-primary" id="save-sync-settings-btn">Save Sync Settings</button>
 
@@ -1487,11 +1515,26 @@ class HomeRoadsApp {
         this.settings.garminStravaAutoSync = (
           shell.querySelector('#setting-garmin-strava') as HTMLInputElement
         ).checked;
-        this.settings.stravaAccessToken = (
-          shell.querySelector('#setting-strava-token') as HTMLInputElement
-        ).value.trim();
+        const tokenInput = shell.querySelector('#setting-strava-token') as HTMLInputElement | null;
+        const pasted = tokenInput?.value.trim() || '';
+        if (pasted) this.settings.stravaAccessToken = pasted;
         await localStore.saveSettings(this.settings);
         this.toast('Saved local sync settings.');
+        this.render();
+      });
+
+      shell.querySelector('#clear-strava-token-btn')?.addEventListener('click', async () => {
+        this.settings.stravaAccessToken = '';
+        await localStore.saveSettings(this.settings);
+        this.toast('Removed the saved personal Strava token from this device.');
+        this.render();
+      });
+
+      shell.querySelector('#strava-disconnect-btn')?.addEventListener('click', async () => {
+        const ok = await disconnectStravaOAuth();
+        this.stravaOAuth = await fetchStravaOAuthStatus();
+        this.toast(ok ? 'Disconnected Strava on this browser.' : 'Could not disconnect Strava.');
+        this.render();
       });
     }
   }
@@ -1591,28 +1634,101 @@ class HomeRoadsApp {
       if (!proceed) return;
     }
 
-    if (!this.settings.stravaAccessToken) {
-      this.toast('Add a personal Strava OAuth token in Profiles & Fun → Sync Settings first (or download .FIT and upload manually).');
-      return;
-    }
+    const meta = {
+      name: `Home Roads — ${ride.routeName}`,
+      description: 'Recorded with Home Roads (© OpenStreetMap contributors)',
+    };
 
     try {
       this.toast('Uploading FIT to Strava…');
       const bytes = encodeRideToFit(ride);
-      const result = await uploadFitToStrava(bytes, this.settings.stravaAccessToken, {
-        name: `Home Roads — ${ride.routeName}`,
-        description: 'Recorded with Home Roads (© OpenStreetMap contributors)',
-      });
+
+      if (this.stravaOAuth.connected) {
+        const result = await uploadFitViaStravaSession(bytes, meta);
+        if (result.ok && result.activityId != null) {
+          ride.exportedTo.strava = new Date().toISOString();
+          await localStore.saveRide(ride);
+          this.toast(`Strava activity ${result.activityId} is ready.`);
+          return;
+        }
+        if (result.unauthorized) {
+          this.stravaOAuth = await fetchStravaOAuthStatus();
+          this.toast(result.message || 'Strava session expired. Connect Strava again in Profiles & Fun.');
+          return;
+        }
+        this.toast(result.message);
+        return;
+      }
+
+      if (!this.settings.stravaAccessToken) {
+        this.toast(
+          this.stravaOAuth.configured
+            ? 'Connect Strava in Profiles & Fun, or paste a personal access token (or download .FIT and upload manually).'
+            : 'Add a personal Strava access token in Profiles & Fun → Sync Settings first (or download .FIT and upload manually).'
+        );
+        return;
+      }
+
+      const result = await uploadFitToStrava(bytes, this.settings.stravaAccessToken, meta);
       if (result.ok && result.activityId != null) {
         ride.exportedTo.strava = new Date().toISOString();
         await localStore.saveRide(ride);
         this.toast(`Strava activity ${result.activityId} is ready.`);
+      } else if (result.unauthorized) {
+        this.toast(manualTokenRejectedMessage(this.stravaOAuth.configured));
       } else {
         this.toast(result.message);
       }
     } catch (err) {
       this.toast(`Strava upload failed: ${(err as Error).message}`);
     }
+  }
+
+  private renderStravaSyncHtml(): string {
+    const savedToken = Boolean(this.settings.stravaAccessToken);
+    const oauthBlock = this.stravaOAuth.configured
+      ? this.stravaOAuth.connected
+        ? `
+          <div class="callout callout-sage" style="margin-top:8px;">
+            <strong>Strava connected${this.stravaOAuth.athleteName ? ` as ${escapeHtml(this.stravaOAuth.athleteName)}` : ''}.</strong>
+            Access tokens expire every 6 hours and are refreshed automatically. Refresh tokens stay in HttpOnly cookies on this deployment, not in IndexedDB.
+          </div>
+          <div class="btn-row" style="margin:10px 0 14px;">
+            <button class="btn btn-sm" id="strava-disconnect-btn">Disconnect Strava</button>
+          </div>
+        `
+        : `
+          <div class="callout" style="margin-top:8px;">
+            Connect Strava once. Home Roads stores the refresh token in an HttpOnly cookie and renews the 6-hour access token before each upload.
+          </div>
+          <div class="btn-row" style="margin:10px 0 14px;">
+            <a class="btn btn-primary" id="strava-connect-btn" href="${escapeHtml(stravaApiUrl('authorize'))}">Connect with Strava</a>
+          </div>
+        `
+      : `
+        <div class="callout" style="margin-top:8px;">
+          Strava OAuth is not available on this host (GitHub Pages and other static deploys cannot keep a client secret). Paste a personal access token below. Those tokens expire about every 6 hours, so later uploads will ask you to paste a new one.
+        </div>
+      `;
+
+    return `
+      ${oauthBlock}
+      <div class="field">
+        <label for="setting-strava-token">${
+          this.stravaOAuth.configured
+            ? 'Optional fallback personal access token (IndexedDB, expires ~6 hours)'
+            : 'Personal Strava access token (stays in device IndexedDB)'
+        }</label>
+        <input id="setting-strava-token" type="password" class="input mono" placeholder="${
+          savedToken ? 'Token saved on this device — paste a new one to replace it' : 'Paste personal Strava access token (optional)'
+        }" value="" autocomplete="off" />
+      </div>
+      ${
+        savedToken
+          ? `<div class="btn-row" style="margin:-4px 0 12px;"><button class="btn btn-sm" id="clear-strava-token-btn">Remove saved personal token</button></div>`
+          : ''
+      }
+    `;
   }
 
   private async seedSampleWeek(): Promise<void> {
