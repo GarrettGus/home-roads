@@ -11,7 +11,7 @@ A local-first 3D indoor cycling web app that turns your Peloton ESP32 bridge's p
 - **Two Imagined Cinematic Worlds**: **Aurelia Pass** (golden aspens, a mirror lake, a stone viaduct and a balcony road beneath snow peaks) and **Celestra Coast** (ocean cliffs, sea stacks, a great arch bridge and a lighthouse). They follow no real geography and use no map data: eroded terrain, forests, raymarched clouds, reflective water and an HDR film grade, lit for every time of day and season.
 - **Spec-Verified Physics & Read-Only Bridge Strategy**: Solves $\eta \cdot P = \frac{1}{2}\rho C_d A v^3 + mg(C_{rr}\cos\theta + \sin\theta)v + mv\frac{dv}{dt}$ with inertia, downhill coasting, 50–150% hill difficulty scaling, read-only shift cues, and a 1 Hz Learned Resistance-to-Watts table.
 - **Web Bluetooth + Built-In Simulator**: Connects to FTMS Indoor Bike Data (`0x1826` / `0x2AD2`), Cycling Power fallback (`0x1818` / `0x2A63`), Heart Rate (`0x180D` / `0x2A37`, e.g. Garmin Forerunner 955 broadcast), and Device Information (`0x180A` / `0x2A26`). Includes a 500 ms desk simulator for testing without hardware.
-- **Workouts, Friel LTHR Zones & Garmin FIT Export**: Free Ride, Aerobic Z2, Sweet Spot, 20-Min FTP Test, Ramp Test, custom JSON workouts, Weekly Check-In with week-over-week deltas, and 1 Hz binary `.fit` export via `@garmin/fitsdk` (plus `.gpx` and Strava upload with a Double-Recording Guard).
+- **Workouts, Friel LTHR Zones & Garmin FIT Export**: Free Ride, Aerobic Z2, Sweet Spot, 20-Min FTP Test, Ramp Test, custom JSON workouts, Weekly Check-In with week-over-week deltas, and 1 Hz binary `.fit` export via `@garmin/fitsdk` (plus `.gpx` and Strava upload with a Double-Recording Guard). On Vercel, Connect with Strava uses OAuth and refreshes the 6-hour access token automatically.
 - **Kid Mode & Family Profiles**: Local IndexedDB profiles (Garrett, Brynn, Little Sibling + custom profiles), oversized kid-friendly HUD, destination progress bar, badges, streaks, 3D Ghost Rider (including Dad's Ghost with handicap), and an obvious **STOP RIDE** button.
 
 ## Local Development
@@ -21,6 +21,22 @@ npm install
 npm test
 npm run dev
 ```
+
+### Strava OAuth (Vercel)
+
+Home Roads is a local-first Vite app. GitHub Pages is static-only, so that deploy still uses an optional personal access token (those tokens expire about every 6 hours). The Vercel deploy can run a real OAuth + refresh flow:
+
+1. Create an API application at [https://www.strava.com/settings/api](https://www.strava.com/settings/api).
+2. Set **Authorization Callback Domain** to your Vercel host (for local dev use `localhost`).
+3. In the Vercel project, add:
+   - `STRAVA_CLIENT_ID`
+   - `STRAVA_CLIENT_SECRET`
+   - Optional: `STRAVA_REDIRECT_URI` (defaults to `{origin}/api/strava/callback`)
+4. Redeploy. In **Profiles & Fun → Sync Settings**, use **Connect with Strava**.
+
+The client secret never ships to the browser. Refresh and access tokens are stored in HttpOnly cookies and renewed before upload. If OAuth is not configured, or a pasted personal token is rejected, the app shows a clear error instead of failing silently.
+
+Copy `.env.example` to `.env` for local `npm run dev` (the Vite dev server serves `/api/strava/*`).
 
 ### Cinematic worlds
 

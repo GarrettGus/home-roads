@@ -1,4 +1,4 @@
-const CACHE_NAME = 'home-roads-shell-v2';
+const CACHE_NAME = 'home-roads-shell-v3';
 // Relative to the worker's own URL, so the same file works at / (Vercel)
 // and at /home-roads/ (GitHub Pages).
 const SHELL_URLS = ['./', './index.html', './manifest.webmanifest', './icon.svg'].map(
@@ -37,6 +37,8 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   // Only cache same-origin app shell assets; leave external OSM/Terrarium APIs to IndexedDB world bakes
   if (url.origin !== self.location.origin) return;
+  // OAuth session/status must never be served from the shell cache.
+  if (url.pathname.includes('/api/')) return;
 
   // Pages: network first, so a new deploy's index.html (and its new hashed
   // bundles) loads on the next visit instead of the visit after. Cache when offline.
