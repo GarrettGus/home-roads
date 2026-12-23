@@ -10,6 +10,8 @@ import {
 } from '../types';
 import { sampleRouteAtDistance } from '../engine/routeProcessor';
 import { buildRibbonSections } from './roadRibbon';
+import { preparedCinematicWorld, prepareCinematicWorld } from './cinematic/assets';
+import { CinematicWorld } from './cinematic/world';
 
 interface BuildingChunk {
   mesh: THREE.Mesh;
@@ -58,6 +60,10 @@ export class HomeRoadsWorldRenderer {
   private riderWheels: THREE.Object3D[] = [];
   private riderCrank: THREE.Object3D | null = null;
   private ghostGroup = new THREE.Group();
+
+  /** Set while an invented route is loaded; it then does all the drawing. */
+  private cinematic: CinematicWorld | null = null;
+  private riderColor = '#e88c30';
 
   private currentRoute: Route | null = null;
   private currentBake: WorldBake | null = null;
@@ -263,9 +269,12 @@ export class HomeRoadsWorldRenderer {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.cinematic?.resize(w, h);
   }
 
   public setRiderColor(hex: string): void {
+    this.riderColor = hex;
+    this.cinematic?.setRiderColor(hex);
     this.scene.remove(this.riderGroup);
     this.riderGroup = new THREE.Group();
     this.riderWheels = [];
@@ -282,6 +291,7 @@ export class HomeRoadsWorldRenderer {
     this.weather = weather;
     this.timeOfDay = timeOfDay;
     this.applyAtmosphere();
+    this.cinematic?.setEnvironment(weather, timeOfDay);
   }
 
   public startFlyThrough(startDist = 0): void {
@@ -326,6 +336,8 @@ export class HomeRoadsWorldRenderer {
         }
       });
     }
+    this.cinematic?.dispose();
+    this.cinematic = null;
     this.buildingChunks = [];
     this.terrainMesh = null;
     this.hasSatelliteTerrain = false;
@@ -333,6 +345,11 @@ export class HomeRoadsWorldRenderer {
     this.decCrowns = [];
     this.lampGlowInst = null;
 
+    if (route.cinematic) {
+      this.riderGroup.visible = this.ghostGroup.visible = false;
+      this.loadCinematicWorld(route);
+      return;
+    }
     this.buildTerrainMesh(bake);
     this.buildCrossRoads(bake);
     this.buildRoadAndBridges(route);
@@ -345,6 +362,21 @@ export class HomeRoadsWorldRenderer {
 
     this.applyAtmosphere();
     this.updateRiderPosition(0, 0, 0, null);
+  }
+
+  private loadCinematicWorld(route: Route): void {
+    const assets = preparedCinematicWorld(route);
+    if (!assets) {
+      // Normally ready by now; otherwise show the world as soon as it is.
+      prepareCinematicWorld(route).then(
+        () => { if (this.currentRoute === route && !this.cinematic) this.loadCinematicWorld(route); },
+        (err) => console.error('Could not load the cinematic world', err)
+      );
+      return;
+    }
+    this.cinematic = new CinematicWorld(this.renderer, assets, route, this.riderColor);
+    this.cinematic.setEnvironment(this.weather, this.timeOfDay);
+    this.resize();
   }
 
   /**
@@ -1509,6 +1541,22 @@ export class HomeRoadsWorldRenderer {
       this.fpsFrames = 0;
     }
 
+    if (this.currentRoute.cinematic) {
+      if (this.flyThroughActive) {
+        this.flyThroughDist = (this.flyThroughDist + 34 * dt) % Math.max(100, this.currentRoute.lengthM);
+      }
+      this.cinematic?.update({
+        dt,
+        distanceM,
+        speedMps,
+        cadenceRpm,
+        ghostDistanceM,
+        cameraMode: this.cameraMode,
+        flyDistanceM: this.flyThroughActive ? this.flyThroughDist : null,
+      });
+      return;
+    }
+
     if (this.flyThroughActive) {
       this.flyThroughDist = (this.flyThroughDist + 65 * dt) % Math.max(100, this.currentRoute.lengthM);
       const sample = sampleRouteAtDistance(this.currentRoute, this.flyThroughDist);
@@ -1623,6 +1671,7 @@ export class HomeRoadsWorldRenderer {
 
   public dispose(): void {
     this.resizeObserver.disconnect();
+    this.cinematic?.dispose();
     Object.values(this.facadeTextures).forEach((t) => t.dispose());
     this.facadeBumpTex.dispose();
     this.roadDiffuseTex.dispose();

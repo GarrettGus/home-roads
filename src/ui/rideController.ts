@@ -557,7 +557,7 @@ export class RideController {
       </div>
       <div></div>
       <div class="hud-osm-credit">
-        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>
+        ${this.route.cinematic ? 'Imagined world' : '<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>'}
       </div>
     `;
 
@@ -621,7 +621,7 @@ export class RideController {
           ${this.ble.simEnabled ? this.renderSimDockHtml() : ''}
         </div>
         <div class="hud-osm-credit">
-          <a href="#" id="hud-credits-link">© OpenStreetMap contributors</a>
+          <a href="#" id="hud-credits-link">${this.route.cinematic ? 'Credits' : '© OpenStreetMap contributors'}</a>
         </div>
       `;
     } else {
@@ -694,7 +694,7 @@ export class RideController {
           ${this.ble.simEnabled ? this.renderSimDockHtml() : ''}
         </div>
         <div class="hud-osm-credit">
-          <a href="#" id="hud-credits-link">© OpenStreetMap contributors</a>
+          <a href="#" id="hud-credits-link">${this.route.cinematic ? 'Credits' : '© OpenStreetMap contributors'}</a>
         </div>
       `;
     }

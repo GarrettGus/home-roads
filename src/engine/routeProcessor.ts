@@ -68,6 +68,7 @@ export function processRawRoute(
     kidFriendly?: boolean;
     finishLandmark?: string;
     theme?: Route['theme'];
+    cinematic?: Route['cinematic'];
   },
   stepM = 10
 ): Route {
@@ -195,6 +196,7 @@ export function processRawRoute(
     kidFriendly: meta.kidFriendly,
     finishLandmark: meta.finishLandmark,
     theme: meta.theme ?? 'midwest',
+    ...(meta.cinematic ? { cinematic: meta.cinematic } : {}),
     createdAt: new Date().toISOString(),
   };
 }

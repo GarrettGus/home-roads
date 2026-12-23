@@ -272,9 +272,10 @@ describe('Bluetooth GATT Decoders (FTMS 0x2AD2 & HR 0x2A37)', () => {
 });
 
 describe('Curated Home Roads Routes & Bridge Deck Preservation', () => {
-  it('generates all 5 Home Roads routes with ~10 m resampling and valid lengths', () => {
+  it('generates the 5 real Home Roads routes and 2 cinematic ones with valid lengths', () => {
     const routes = buildPresetRoutes();
-    expect(routes).toHaveLength(5);
+    expect(routes).toHaveLength(7);
+    expect(routes.filter((r) => r.cinematic).map((r) => r.id)).toEqual(['aurelia-pass', 'celestra-coast']);
     const commute = routes.find((r) => r.id === 'st-anthony-commute')!;
     expect(commute.lengthM).toBeGreaterThan(10000); // ~8 miles
     expect(commute.points.some((p) => p.isBridge)).toBe(true);

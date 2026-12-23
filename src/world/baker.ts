@@ -14,6 +14,7 @@ import {
   WorldBake,
 } from '../types';
 import { latLonToLocalXZ, localXZToLatLon } from '../engine/routeProcessor';
+import { prepareCinematicWorld } from './cinematic/assets';
 
 export interface BakeProgress {
   stage: string;
@@ -643,6 +644,29 @@ function classifyBuilding(
 }
 
 /**
+ * Invented routes ship with their own world, so nothing is downloaded from map services:
+ * this assembles it in memory and returns an empty bake for the parts of the app that expect one.
+ */
+async function bakeCinematicWorld(route: Route, options: BakeOptions): Promise<WorldBake> {
+  await prepareCinematicWorld(route, (stage, pct) => options.onProgress?.({ stage, pct }));
+  return {
+    routeId: route.id,
+    bakeVersion: BAKE_VERSION,
+    mode: 'curated-offline',
+    bbox: { south: route.originLat, west: route.originLon, north: route.originLat, east: route.originLon },
+    corridorM: 0,
+    sources: [],
+    bakedAt: new Date().toISOString(),
+    sizeBytes: 0,
+    terrain: { minX: 0, maxX: 0, minZ: 0, maxZ: 0, cols: 0, rows: 0, heights: [] },
+    buildings: [],
+    water: [],
+    trees: [],
+    lamps: [],
+  };
+}
+
+/**
  * Full Photorealistic World Baker:
  * Route -> Corridor -> AWS Terrarium Elevation + Esri Satellite Imagery + Real OSM Geometry (Prebaked Pack / Live Overpass / PMTiles)
  */
@@ -650,6 +674,7 @@ export async function bakeWorldForRoute(
   route: Route,
   options: BakeOptions
 ): Promise<WorldBake> {
+  if (route.cinematic) return bakeCinematicWorld(route, options);
   const corridorM = options.corridorM ?? 500;
   const progress = options.onProgress ?? (() => {});
   const nowIso = new Date().toISOString();

@@ -17,6 +17,7 @@ import { ActiveRideCheckpoint, DEFAULT_SETTINGS, localStore } from './storage/db
 import { BluetoothManager } from './ble/bluetooth';
 import { LearnedResistanceMap } from './engine/resistanceMap';
 import { BAKE_VERSION, bakeWorldForRoute, BakeProgress } from './world/baker';
+import { preparedCinematicWorld } from './world/cinematic/assets';
 import { parseCustomWorkoutSteps } from './engine/workoutSteps';
 import { pickGhostRide } from './engine/ghost';
 import {
@@ -229,7 +230,7 @@ class HomeRoadsApp {
 
   private ensureBaked(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles' = 'curated-offline', pmtilesFile?: File): Promise<WorldBake> {
     const existing = this.bakes.get(route.id);
-    if (mode === 'curated-offline' && existing && existing.bakeVersion >= BAKE_VERSION) {
+    if (!route.cinematic && mode === 'curated-offline' && existing && existing.bakeVersion >= BAKE_VERSION) {
       return Promise.resolve(existing);
     }
     // A ride or preview started while the same world is still baking waits for
@@ -243,8 +244,11 @@ class HomeRoadsApp {
   }
 
   private async runBake(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles', pmtilesFile?: File): Promise<WorldBake> {
-    this.bakingProgress = { stage: 'Starting real OSM + Satellite world bake…', pct: 5 };
-    this.render();
+    const ready = route.cinematic && preparedCinematicWorld(route);
+    if (!ready) {
+      this.bakingProgress = { stage: route.cinematic ? 'Loading the landscape…' : 'Starting real OSM + Satellite world bake…', pct: 5 };
+      this.render();
+    }
 
     let bake: WorldBake;
     try {
@@ -259,6 +263,12 @@ class HomeRoadsApp {
           if (lbl) lbl.textContent = `${p.stage} (${p.pct}%)`;
         },
       });
+      if (route.cinematic) {
+        // Built from the app's own files each time; there is nothing to cache or credit to a map.
+        this.bakingProgress = null;
+        if (!ready) this.render();
+        return bake;
+      }
       this.bakes.set(route.id, bake);
       try {
         await localStore.saveBake(bake);
@@ -456,7 +466,7 @@ class HomeRoadsApp {
               </div>
               <div class="btn-row">
                 ${r.kidFriendly ? '<span class="badge badge-sky">Kid Friendly</span>' : ''}
-                ${bake ? `<span class="badge badge-sage">Cached · ${bake.mode === 'live-osm' ? 'Live OSM' : bake.mode === 'pmtiles' ? 'PMTiles' : 'OSM pack'}</span>` : '<span class="badge">Not Baked</span>'}
+                ${r.cinematic ? '<span class="badge badge-accent">Cinematic</span>' : bake ? `<span class="badge badge-sage">Cached · ${bake.mode === 'live-osm' ? 'Live OSM' : bake.mode === 'pmtiles' ? 'PMTiles' : 'OSM pack'}</span>` : '<span class="badge">Not Baked</span>'}
               </div>
             </div>
             <div class="muted">${escapeHtml(r.description)}</div>
@@ -472,7 +482,7 @@ class HomeRoadsApp {
               </div>
               <div>
                 <div class="route-stat-val">${r.points.length}</div>
-                <div class="route-stat-lbl">10 m pts</div>
+                <div class="route-stat-lbl">${r.cinematic ? '4' : '10'} m pts</div>
               </div>
             </div>
             <div class="btn-row" style="margin-top:auto;">
@@ -489,7 +499,7 @@ class HomeRoadsApp {
       <div class="page-header">
         <div>
           <h1>Your Home Roads</h1>
-          <p>Pick a route around Saint Anthony, Boston, Manasquan, or Oregon — or import GPX/FIT or draw your own. Bake once from OpenStreetMap + AWS Terrain Tiles and ride offline.</p>
+          <p>Pick a route around Saint Anthony, Boston, Manasquan, or Oregon, ride one of two imagined cinematic worlds — or import GPX/FIT or draw your own. Bake once from OpenStreetMap + AWS Terrain Tiles and ride offline.</p>
         </div>
         <div class="btn-row">
           <button class="btn" id="toggle-import-btn">${this.showImportDrawer ? 'Hide Import / Draw' : '+ Import GPX / FIT or Draw Map'}</button>
@@ -506,18 +516,25 @@ class HomeRoadsApp {
             <h2 style="margin:2px 0 4px;">${escapeHtml(sel.name)}</h2>
             <div class="muted">
               ${
-                selBake
+                sel.cinematic
+                  ? 'An imagined place with its own landscape: nothing to bake, and no map data involved. Try it at different times of day and in October or snow.'
+                  : selBake
                   ? `Real OSM: ${selBake.buildings.length} buildings · ${selBake.crossRoads?.length ?? 0} streets · ${selBake.trees.length} trees · ${selBake.water.length} ${selBake.water.length === 1 ? 'water body' : 'water bodies'}${selBake.realOsmCount?.hasSatellite ? ' · Esri Satellite draped' : ''}${selBake.realOsmCount?.hasTerrarium ? ' · AWS 3DEP elevation' : ''} (${formatBytes(selBake.sizeBytes)})`
                   : 'Click Ride Now or Bake below to fetch real OpenStreetMap footprints + Esri Satellite aerial photos + AWS Terrain Tiles.'
               }
             </div>
           </div>
           <div class="btn-row">
+            ${
+              sel.cinematic
+                ? ''
+                : `
             <button class="btn btn-sm btn-primary" id="bake-live-btn">Re-Bake Live OSM + Satellite</button>
             <label class="btn btn-sm" style="cursor:pointer;">
               Load .pmtiles
               <input type="file" id="pmtiles-file-input" accept=".pmtiles" style="display:none;" />
-            </label>
+            </label>`
+            }
             <button class="btn btn-sm btn-sage" id="preview-selected-btn">Preview Fly-Through</button>
           </div>
         </div>
@@ -1707,7 +1724,8 @@ class HomeRoadsApp {
             <div class="card-subtle" style="margin:12px 0;">
               <strong>Map Data:</strong> <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a> (ODbL 1.0)<br/>
               <strong>Terrain Elevation:</strong> <a href="https://registry.opendata.aws/terrain-tiles/" target="_blank" rel="noopener">AWS Terrain Tiles (USGS 3DEP / SRTM / Mapzen Joerd)</a><br/>
-              <strong>Vector Extracts:</strong> <a href="https://docs.protomaps.com/" target="_blank" rel="noopener">Protomaps PMTiles</a> · <strong>FIT Export:</strong> Garmin FIT JavaScript SDK
+              <strong>Vector Extracts:</strong> <a href="https://docs.protomaps.com/" target="_blank" rel="noopener">Protomaps PMTiles</a> · <strong>FIT Export:</strong> Garmin FIT JavaScript SDK<br/>
+              <strong>Cinematic worlds:</strong> imagined places, no map data. Tree meshes and bark, leaf and ground textures from <a href="https://github.com/dgreenheck/ez-tree" target="_blank" rel="noopener">ez-tree</a> (MIT)
             </div>
             ${
               bakeList.length > 0
