@@ -35,7 +35,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
 /** Each ride stores at most 600, so this keeps roughly the last 8 rides: plenty for the table, quick to load at start. */
 export const MAX_RESISTANCE_SAMPLES = 5000;
 
-const ACTIVE_RIDE_CHECKPOINT_KEY = 'home-roads-active-ride-v1';
+/** Legacy localStorage key used before checkpoints moved to IndexedDB. */
+export const ACTIVE_RIDE_CHECKPOINT_KEY = 'home-roads-active-ride-v1';
+const ACTIVE_RIDE_CHECKPOINT_META_KEY = 'activeRideCheckpoint';
+const CHECKPOINT_MAX_AGE_MS = 12 * 3600 * 1000;
 
 export interface ActiveRideCheckpoint {
   profileId: string;
@@ -46,6 +49,25 @@ export interface ActiveRideCheckpoint {
   distanceM: number;
   samples: Ride['samples'];
   savedAt: number;
+}
+
+function isActiveRideCheckpoint(value: unknown): value is ActiveRideCheckpoint {
+  if (!value || typeof value !== 'object') return false;
+  const cp = value as ActiveRideCheckpoint;
+  return (
+    typeof cp.profileId === 'string' &&
+    typeof cp.routeId === 'string' &&
+    (cp.workoutId === null || typeof cp.workoutId === 'string') &&
+    typeof cp.startTime === 'string' &&
+    typeof cp.elapsedSec === 'number' &&
+    typeof cp.distanceM === 'number' &&
+    Array.isArray(cp.samples) &&
+    typeof cp.savedAt === 'number'
+  );
+}
+
+function checkpointIsFresh(cp: ActiveRideCheckpoint): boolean {
+  return Date.now() - cp.savedAt <= CHECKPOINT_MAX_AGE_MS;
 }
 
 function sameGeometry(a: Route, b: Route): boolean {
@@ -271,34 +293,77 @@ class LocalStore {
     await this.put(STORES.meta, { key: 'settings', value: settings });
   }
 
-  // Crash/reload recovery checkpoint (per spec: restore ride state after a reload)
-  saveActiveRideCheckpoint(cp: ActiveRideCheckpoint): void {
-    try {
-      localStorage.setItem(ACTIVE_RIDE_CHECKPOINT_KEY, JSON.stringify(cp));
-    } catch {
-      // ignore storage quota errors
-    }
+  // Crash/reload recovery checkpoint (per spec: restore ride state after a reload).
+  // Stored in IndexedDB so multi-hour 1 Hz sample arrays are not bound by localStorage quota.
+  async saveActiveRideCheckpoint(cp: ActiveRideCheckpoint): Promise<void> {
+    await this.put(STORES.meta, { key: ACTIVE_RIDE_CHECKPOINT_META_KEY, value: cp });
+    this.removeLegacyLocalStorageCheckpoint();
   }
-  loadActiveRideCheckpoint(): ActiveRideCheckpoint | null {
+
+  async loadActiveRideCheckpoint(): Promise<ActiveRideCheckpoint | null> {
+    let stored: ActiveRideCheckpoint | null = null;
     try {
+      const rec = await this.getByKey<{ key: string; value: unknown }>(
+        STORES.meta,
+        ACTIVE_RIDE_CHECKPOINT_META_KEY
+      );
+      if (isActiveRideCheckpoint(rec?.value)) {
+        stored = rec.value;
+      } else if (rec?.value != null) {
+        await this.del(STORES.meta, ACTIVE_RIDE_CHECKPOINT_META_KEY);
+      }
+    } catch (err) {
+      // Fall through to the legacy localStorage checkpoint if IndexedDB cannot be read.
+      console.warn('Could not read IndexedDB ride checkpoint', err);
+    }
+
+    if (!stored) {
+      const legacy = this.readLegacyLocalStorageCheckpoint();
+      if (legacy) {
+        stored = legacy;
+        try {
+          await this.put(STORES.meta, { key: ACTIVE_RIDE_CHECKPOINT_META_KEY, value: legacy });
+          this.removeLegacyLocalStorageCheckpoint();
+        } catch (err) {
+          // Keep serving the legacy copy until a later save can migrate it.
+          console.warn('Could not migrate ride checkpoint to IndexedDB', err);
+        }
+      }
+    } else {
+      this.removeLegacyLocalStorageCheckpoint();
+    }
+
+    if (!stored) return null;
+    if (!checkpointIsFresh(stored)) {
+      await this.clearActiveRideCheckpoint();
+      return null;
+    }
+    return stored;
+  }
+
+  async clearActiveRideCheckpoint(): Promise<void> {
+    await this.del(STORES.meta, ACTIVE_RIDE_CHECKPOINT_META_KEY);
+    this.removeLegacyLocalStorageCheckpoint();
+  }
+
+  private readLegacyLocalStorageCheckpoint(): ActiveRideCheckpoint | null {
+    try {
+      if (typeof localStorage === 'undefined') return null;
       const raw = localStorage.getItem(ACTIVE_RIDE_CHECKPOINT_KEY);
       if (!raw) return null;
-      const parsed = JSON.parse(raw) as ActiveRideCheckpoint;
-      // Expire checkpoints older than 12 hours
-      if (Date.now() - parsed.savedAt > 12 * 3600 * 1000) {
-        this.clearActiveRideCheckpoint();
-        return null;
-      }
-      return parsed;
+      const parsed: unknown = JSON.parse(raw);
+      return isActiveRideCheckpoint(parsed) ? parsed : null;
     } catch {
       return null;
     }
   }
-  clearActiveRideCheckpoint(): void {
+
+  private removeLegacyLocalStorageCheckpoint(): void {
     try {
+      if (typeof localStorage === 'undefined') return;
       localStorage.removeItem(ACTIVE_RIDE_CHECKPOINT_KEY);
     } catch {
-      // ignore
+      // Legacy cleanup is best-effort; IndexedDB is the source of truth.
     }
   }
 }

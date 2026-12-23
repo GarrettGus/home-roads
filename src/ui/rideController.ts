@@ -89,12 +89,19 @@ export class RideController {
   private lastCheckpointSec = 0;
   private hudRenderAccum = 0;
   private sparkKey = '';
+  private checkpointSaveTimer: number | null = null;
+  private checkpointSaveInFlight = false;
+  private checkpointSaveQueued = false;
+  private checkpointSaveFailed = false;
+  private checkpointPersistEnabled = false;
+  private checkpointWriteChain: Promise<void> = Promise.resolve();
 
   private onFinishCb: ((res: RideFinishResult) => void) | null = null;
   private onExitFlyThroughCb: (() => void) | null = null;
   private onSettingsChangedCb: ((s: AppSettings) => void) | null = null;
   private onOpenCreditsCb: (() => void) | null = null;
   private onSaveErrorCb: ((err: Error) => void) | null = null;
+  private onCheckpointErrorCb: ((err: Error) => void) | null = null;
 
   private keyHandler: (e: KeyboardEvent) => void;
 
@@ -108,6 +115,7 @@ export class RideController {
       onSettingsChanged: (s: AppSettings) => void;
       onOpenCredits: () => void;
       onSaveError?: (err: Error) => void;
+      onCheckpointError?: (err: Error) => void;
     }
   ) {
     this.stageEl = stageEl;
@@ -118,6 +126,7 @@ export class RideController {
     this.onSettingsChangedCb = callbacks.onSettingsChanged;
     this.onOpenCreditsCb = callbacks.onOpenCredits;
     this.onSaveErrorCb = callbacks.onSaveError ?? null;
+    this.onCheckpointErrorCb = callbacks.onCheckpointError ?? null;
 
     this.stageEl.innerHTML = `
       <div class="ride-canvas-host" id="ride-canvas-host"></div>
@@ -207,6 +216,9 @@ export class RideController {
     this.lastCheckpointSec = this.elapsedActiveSec;
     this.hudRenderAccum = 1;
     this.sparkKey = '';
+    this.checkpointSaveFailed = false;
+    this.checkpointSaveQueued = false;
+    this.checkpointPersistEnabled = true;
 
     this.ble.setSimLthr(this.profile.lthrBpm);
 
@@ -405,19 +417,11 @@ export class RideController {
           this.ftpTestPowerSamples.push(powerW);
         }
 
-        // Reload checkpoint every 10 active seconds
+        // Reload checkpoint every 10 active seconds. Persist off the animation
+        // frame so a growing sample array cannot stall the render loop.
         if (this.elapsedActiveSec - this.lastCheckpointSec >= 10) {
           this.lastCheckpointSec = this.elapsedActiveSec;
-          localStore.saveActiveRideCheckpoint({
-            profileId: this.profile.id,
-            routeId: this.route.id,
-            workoutId: this.workout.id,
-            startTime: this.rideStartIso,
-            elapsedSec: Math.floor(this.elapsedActiveSec),
-            distanceM: this.physicsState.distanceM,
-            samples: this.samples,
-            savedAt: Date.now(),
-          });
+          this.scheduleCheckpointSave();
         }
       }
     }
@@ -503,24 +507,26 @@ export class RideController {
         console.warn('Could not save learned resistance samples', err);
       }
     }
+    this.checkpointPersistEnabled = false;
+    await this.checkpointWriteChain;
     try {
       await localStore.saveRide(ride);
     } catch (err) {
       // Keep the reload checkpoint so the ride can still be resumed and saved.
-      localStore.saveActiveRideCheckpoint({
-        profileId: this.profile.id,
-        routeId: this.route.id,
-        workoutId: this.workout.id,
-        startTime: this.rideStartIso,
-        elapsedSec: Math.floor(this.elapsedActiveSec),
-        distanceM: this.physicsState.distanceM,
-        samples: this.samples,
-        savedAt: Date.now(),
-      });
+      try {
+        await localStore.saveActiveRideCheckpoint(this.buildCheckpoint());
+      } catch (checkpointErr) {
+        this.checkpointSaveFailed = true;
+        this.reportCheckpointError(checkpointErr);
+      }
       this.onSaveErrorCb?.(err as Error);
       return;
     }
-    localStore.clearActiveRideCheckpoint();
+    try {
+      await localStore.clearActiveRideCheckpoint();
+    } catch (err) {
+      console.warn('Could not clear ride checkpoint after save', err);
+    }
 
     // Suggest new FTP if the rider completed at least one full minute of a test block.
     // Ramp tests use 75% of the best minute, not the average of the easy steps.
@@ -544,9 +550,69 @@ export class RideController {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.checkpointSaveTimer != null) {
+      window.clearTimeout(this.checkpointSaveTimer);
+      this.checkpointSaveTimer = null;
+    }
     window.removeEventListener('keydown', this.keyHandler);
     this.stageEl.classList.remove('active');
     document.body.style.overflow = '';
+  }
+
+  private buildCheckpoint(): ActiveRideCheckpoint {
+    return {
+      profileId: this.profile.id,
+      routeId: this.route.id,
+      workoutId: this.workout.id,
+      startTime: this.rideStartIso,
+      elapsedSec: Math.floor(this.elapsedActiveSec),
+      distanceM: this.physicsState.distanceM,
+      samples: this.samples.slice(),
+      savedAt: Date.now(),
+    };
+  }
+
+  private scheduleCheckpointSave(): void {
+    if (!this.checkpointPersistEnabled || this.checkpointSaveTimer != null) return;
+    this.checkpointSaveTimer = window.setTimeout(() => {
+      this.checkpointSaveTimer = null;
+      void this.flushCheckpointSave();
+    }, 0);
+  }
+
+  private async flushCheckpointSave(): Promise<void> {
+    if (!this.checkpointPersistEnabled) return;
+    if (this.checkpointSaveInFlight) {
+      this.checkpointSaveQueued = true;
+      return;
+    }
+    this.checkpointSaveInFlight = true;
+    const snapshot = this.buildCheckpoint();
+    const write = this.checkpointWriteChain.then(() => localStore.saveActiveRideCheckpoint(snapshot));
+    this.checkpointWriteChain = write.then(
+      () => undefined,
+      () => undefined
+    );
+    try {
+      await write;
+      this.checkpointSaveFailed = false;
+    } catch (err) {
+      const firstFailure = !this.checkpointSaveFailed;
+      this.checkpointSaveFailed = true;
+      if (firstFailure) this.reportCheckpointError(err);
+    } finally {
+      this.checkpointSaveInFlight = false;
+      if (this.checkpointSaveQueued && this.checkpointPersistEnabled) {
+        this.checkpointSaveQueued = false;
+        this.scheduleCheckpointSave();
+      }
+    }
+  }
+
+  private reportCheckpointError(err: unknown): void {
+    const error = err instanceof Error ? err : new Error(String(err));
+    console.warn('Could not save ride crash-recovery checkpoint', error);
+    this.onCheckpointErrorCb?.(error);
   }
 
   private renderFlyThroughHud(): void {
@@ -825,6 +891,8 @@ export class RideController {
       if (tel.reconnecting || tel.stale || !tel.bridgeConnected) {
         const coasting = !this.physicsState.paused && this.physicsState.speedMps > 0.3;
         bannerSlot.innerHTML = `<div class="hud-center-banner" style="border-color:var(--danger);color:#fca5a5;">Bridge lost — ${coasting ? 'coasting' : 'paused'} (reconnecting automatically…)</div>`;
+      } else if (this.checkpointSaveFailed) {
+        bannerSlot.innerHTML = `<div class="hud-center-banner" style="border-color:var(--danger);color:#fca5a5;">Crash recovery could not be saved. Keep this tab open until you finish the ride.</div>`;
       } else if (this.manualPause) {
         bannerSlot.innerHTML = `<div class="hud-center-banner">Ride Paused — press Resume or P to continue</div>`;
       } else if (this.physicsState.paused && this.elapsedActiveSec < 2) {

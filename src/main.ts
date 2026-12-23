@@ -146,7 +146,7 @@ class HomeRoadsApp {
       this.selectedRouteId = this.routes[0].id;
     }
 
-    this.pendingCheckpoint = localStore.loadActiveRideCheckpoint();
+    this.pendingCheckpoint = await localStore.loadActiveRideCheckpoint();
 
     // Create shell + persistent 3D ride stage
     this.root.innerHTML = `
@@ -175,9 +175,19 @@ class HomeRoadsApp {
         this.renderModal();
       },
       onSaveError: (err) => {
-        this.pendingCheckpoint = localStore.loadActiveRideCheckpoint();
-        this.render();
-        this.toast(`Could not save the ride (${err.message}). It is kept as an interrupted ride: resume it to try again.`);
+        void localStore
+          .loadActiveRideCheckpoint()
+          .then((cp) => {
+            this.pendingCheckpoint = cp;
+            this.render();
+            this.toast(`Could not save the ride (${err.message}). It is kept as an interrupted ride: resume it to try again.`);
+          })
+          .catch(() => {
+            this.toast(`Could not save the ride (${err.message}). Resume may be unavailable until storage recovers.`);
+          });
+      },
+      onCheckpointError: (err) => {
+        this.toast(`Could not save crash recovery (${err.message}). Keep this tab open until you finish the ride.`);
       },
     });
 
@@ -430,9 +440,12 @@ class HomeRoadsApp {
       if (this.pendingCheckpoint) void this.launchRide(this.pendingCheckpoint);
     });
     shell.querySelector('#discard-cp-btn')?.addEventListener('click', () => {
-      localStore.clearActiveRideCheckpoint();
-      this.pendingCheckpoint = null;
-      this.render();
+      void localStore.clearActiveRideCheckpoint().then(() => {
+        this.pendingCheckpoint = null;
+        this.render();
+      }).catch((err) => {
+        this.toast(`Could not discard the interrupted ride (${(err as Error).message}).`);
+      });
     });
 
     this.wireTabEvents();
