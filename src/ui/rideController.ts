@@ -431,7 +431,8 @@ export class RideController {
       this.physicsState.distanceM,
       isPaused ? 0 : this.physicsState.speedMps,
       isPaused ? 0 : tel.cadenceRpm,
-      ghostDist
+      ghostDist,
+      isPaused
     );
 
     // Update DOM HUD at ~5 Hz for buttery 60 fps canvas performance
