@@ -7,13 +7,14 @@ import {
   GhostConfig,
   Profile,
   Ride,
+  RideSummary,
   Route,
   TimeOfDayPreset,
   WeatherPreset,
   WorldBake,
   Workout,
 } from './types';
-import { ActiveRideCheckpoint, DEFAULT_SETTINGS, localStore } from './storage/db';
+import { ActiveRideCheckpoint, DEFAULT_SETTINGS, localStore, newestFirst } from './storage/db';
 import { BluetoothManager } from './ble/bluetooth';
 import { LearnedResistanceMap } from './engine/resistanceMap';
 import { BAKE_VERSION, bakeWorldForRoute, BakeProgress } from './world/baker';
@@ -73,7 +74,10 @@ class HomeRoadsApp {
   private profiles: Profile[] = [];
   private routes: Route[] = [];
   private bakes = new Map<string, WorldBake>();
-  private rides: Ride[] = [];
+  /** Newest first, without samples: use localStore.getRide for those. */
+  private rides: RideSummary[] = [];
+  /** Set while rides from an older version of the app are still being added to `rides`. */
+  private rideIndexing: Promise<void> | null = null;
   private workouts: Workout[] = [];
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
   private stravaOAuth: StravaOAuthStatus = {
@@ -138,11 +142,11 @@ class HomeRoadsApp {
 
   private async boot(): Promise<void> {
     await localStore.init();
-    const [profiles, routes, bakes, rides, workouts, settings, resSamples] = await Promise.all([
+    const [profiles, routes, bakes, rideList, workouts, settings, resSamples] = await Promise.all([
       localStore.getProfiles(),
       localStore.getRoutes(),
       localStore.getAllBakes(),
-      localStore.getRides(),
+      localStore.getRideSummaries(),
       localStore.getWorkouts(),
       localStore.getSettings(),
       localStore.getResistanceSamples(),
@@ -151,7 +155,7 @@ class HomeRoadsApp {
     this.profiles = profiles;
     this.routes = routes;
     this.bakes = new Map(bakes.map((b) => [b.routeId, b]));
-    this.rides = rides;
+    this.rides = rideList.rides;
     this.workouts = workouts;
     this.settings = settings;
     this.resistanceMap = new LearnedResistanceMap(resSamples);
@@ -183,7 +187,7 @@ class HomeRoadsApp {
     const stageEl = this.root.querySelector('#ride-stage') as HTMLElement;
     this.rideController = new RideController(stageEl, this.ble, this.resistanceMap, {
       onFinish: async (res) => {
-        this.rides = await localStore.getRides();
+        await this.reloadRides();
         this.pendingCheckpoint = null;
         this.lastRideFinish = res;
         this.render();
@@ -230,6 +234,7 @@ class HomeRoadsApp {
       }
     }, 500);
 
+    this.indexRides(rideList.missing);
     this.render();
     if (oauthReturn?.kind === 'connected' && this.stravaOAuth.connected) {
       const who = this.stravaOAuth.athleteName ? ` as ${this.stravaOAuth.athleteName}` : '';
@@ -243,6 +248,41 @@ class HomeRoadsApp {
     // tiles download. A ride started meanwhile waits for this same bake.
     const defaultRoute = this.routes.find((r) => r.id === this.selectedRouteId);
     if (defaultRoute) this.bakeInBackground(defaultRoute, 'curated-offline');
+  }
+
+  private async reloadRides(): Promise<void> {
+    const { rides, missing } = await localStore.getRideSummaries();
+    this.addRides(rides);
+    this.indexRides(missing);
+  }
+
+  private addRides(rides: RideSummary[]): void {
+    const byId = new Map([...this.rides, ...rides].map((r) => [r.id, r]));
+    this.rides = [...byId.values()].sort(newestFirst);
+  }
+
+  /** Adds rides from an older version of the app in the background, newest first. */
+  private indexRides(missing: string[]): void {
+    const known = new Set(this.rides.map((r) => r.id));
+    const ids = missing.filter((id) => !known.has(id));
+    if (this.rideIndexing || ids.length === 0) return;
+    let first = true;
+    this.rideIndexing = localStore
+      .indexRides(ids, (rides) => {
+        this.addRides(rides);
+        // The newest rides fill this week's totals; the full list follows at the end.
+        if (first) this.renderRideTabs();
+        first = false;
+      })
+      .finally(() => {
+        this.rideIndexing = null;
+        this.renderRideTabs();
+      });
+  }
+
+  private renderRideTabs(): void {
+    const typing = document.activeElement?.matches('input, select, textarea');
+    if (this.activeTab === 'weekly' || (this.activeTab === 'profiles' && !typing)) this.render();
   }
 
   private get activeProfile(): Profile {
@@ -364,9 +404,19 @@ class HomeRoadsApp {
       }
 
       // Pick ghost source ride if enabled (null: steady pacer)
-      const ghostSourceRide = this.ghostConfig.enabled
-        ? pickGhostRide(this.rides, this.profiles, route.id, profile.id, this.ghostConfig.source)
-        : null;
+      let ghostSourceRide: Ride | null = null;
+      if (this.ghostConfig.enabled) {
+        if (this.rideIndexing) {
+          this.toast('Reading your earlier rides to find the ghost…');
+          await this.rideIndexing;
+        }
+        const pick = pickGhostRide(this.rides, this.profiles, route.id, profile.id, this.ghostConfig.source);
+        try {
+          if (pick) ghostSourceRide = (await localStore.getRide(pick.id)) ?? null;
+        } catch (err) {
+          console.warn('Could not read the ghost ride', err);
+        }
+      }
 
       this.rideController.startRide({
         profile,
@@ -879,7 +929,7 @@ class HomeRoadsApp {
           <p>Lightweight weekly summary of rides, time, distance, average power, and Friel LTHR (${p.lthrBpm} bpm) zone balance compared to last week.</p>
         </div>
         <div class="btn-row">
-          ${profileRides.length === 0 ? `<button class="btn" id="seed-sample-week-btn">Load Sample Week to Preview</button>` : ''}
+          ${profileRides.length === 0 && !this.rideIndexing ? `<button class="btn" id="seed-sample-week-btn">Load Sample Week to Preview</button>` : ''}
         </div>
       </div>
 
@@ -921,8 +971,11 @@ class HomeRoadsApp {
 
       <div class="card">
         <h2>Recorded Rides &amp; FIT / Strava Export</h2>
+        ${this.rideIndexingNote()}
         ${
-          profileRides.length === 0
+          profileRides.length === 0 && this.rideIndexing
+            ? ''
+            : profileRides.length === 0
             ? `<p class="muted">No recorded rides for ${escapeHtml(p.name)} yet. Complete a ride or click "Load Sample Week to Preview" above.</p>`
             : `
             <div style="overflow-x:auto;">
@@ -967,6 +1020,12 @@ class HomeRoadsApp {
         }
       </div>
     `;
+  }
+
+  private rideIndexingNote(): string {
+    return this.rideIndexing
+      ? '<p class="muted">Still reading your earlier rides. Totals and the full list are complete in a moment.</p>'
+      : '';
   }
 
   /* ========================= TAB 4: WORKOUTS & RESISTANCE MAP ========================= */
@@ -1182,6 +1241,7 @@ class HomeRoadsApp {
           <div>
             <h2>Badges &amp; Riding Streak — ${escapeHtml(p.name)}</h2>
             <div class="muted">Fun milestones for kids and family rides across your home roads.</div>
+            ${this.rideIndexingNote()}
           </div>
           <div class="btn-row">
             <span class="badge badge-accent" style="font-size:13px;padding:6px 12px;">🔥 ${streak}-day streak</span>
@@ -1420,20 +1480,17 @@ class HomeRoadsApp {
       });
       shell.querySelectorAll('[data-export-fit]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const ride = this.rides.find((r) => r.id === (btn as HTMLElement).dataset.exportFit);
-          if (ride) this.exportRideFit(ride);
+          void this.withFullRide((btn as HTMLElement).dataset.exportFit, (ride) => this.exportRideFit(ride));
         });
       });
       shell.querySelectorAll('[data-export-gpx]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const ride = this.rides.find((r) => r.id === (btn as HTMLElement).dataset.exportGpx);
-          if (ride) this.exportRideGpx(ride);
+          void this.withFullRide((btn as HTMLElement).dataset.exportGpx, (ride) => this.exportRideGpx(ride));
         });
       });
       shell.querySelectorAll('[data-export-strava]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const ride = this.rides.find((r) => r.id === (btn as HTMLElement).dataset.exportStrava);
-          if (ride) void this.uploadRideToStrava(ride);
+          void this.withFullRide((btn as HTMLElement).dataset.exportStrava, (ride) => this.uploadRideToStrava(ride));
         });
       });
     }
@@ -1605,14 +1662,26 @@ class HomeRoadsApp {
   }
 
   /* ========================= EXPORTS & SYNC ========================= */
+  /** `rides` has no samples; an export needs the full recording. */
+  private async withFullRide(id: string | undefined, use: (ride: Ride) => void | Promise<void>): Promise<void> {
+    try {
+      const ride = id ? await localStore.getRide(id) : undefined;
+      if (!ride) throw new Error('it is no longer stored on this device');
+      await use(ride);
+    } catch (err) {
+      this.toast(`Could not read that ride: ${(err as Error).message}`);
+    }
+  }
+
   private exportRideFit(ride: Ride): void {
     try {
       const bytes = encodeRideToFit(ride);
       const slug = ride.routeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
       const day = ride.startTime.slice(0, 10);
       triggerBinaryDownload(bytes, `home-roads-${slug}-${day}.fit`, 'application/vnd.ant.fit');
-      ride.exportedTo.fit = new Date().toISOString();
-      void localStore.saveRide(ride);
+      localStore
+        .markRideExported(ride.id, { fit: new Date().toISOString() })
+        .catch((err) => console.warn('Could not note the FIT export', err));
       this.toast('Downloaded Garmin-compatible binary .FIT file!');
     } catch (err) {
       this.toast(`FIT export error: ${(err as Error).message}`);
@@ -1646,8 +1715,7 @@ class HomeRoadsApp {
       if (this.stravaOAuth.connected) {
         const result = await uploadFitViaStravaSession(bytes, meta);
         if (result.ok && result.activityId != null) {
-          ride.exportedTo.strava = new Date().toISOString();
-          await localStore.saveRide(ride);
+          await localStore.markRideExported(ride.id, { strava: new Date().toISOString() });
           this.toast(`Strava activity ${result.activityId} is ready.`);
           return;
         }
@@ -1671,8 +1739,7 @@ class HomeRoadsApp {
 
       const result = await uploadFitToStrava(bytes, this.settings.stravaAccessToken, meta);
       if (result.ok && result.activityId != null) {
-        ride.exportedTo.strava = new Date().toISOString();
-        await localStore.saveRide(ride);
+        await localStore.markRideExported(ride.id, { strava: new Date().toISOString() });
         this.toast(`Strava activity ${result.activityId} is ready.`);
       } else if (result.unauthorized) {
         this.toast(manualTokenRejectedMessage(this.stravaOAuth.configured));
@@ -1789,7 +1856,7 @@ class HomeRoadsApp {
       makeDemoRide(10, r2, 24, 172, 163),
     ];
     for (const d of demos) await localStore.saveRide(d);
-    this.rides = await localStore.getRides();
+    await this.reloadRides();
     this.toast(`Loaded sample week for ${p.name} so you can inspect weekly deltas & FIT export.`);
     this.render();
   }

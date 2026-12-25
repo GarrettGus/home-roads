@@ -6,7 +6,7 @@ import {
   hasThreeRideDaysInOneWeek,
   localDayKey,
 } from '../src/data/presets';
-import { Profile, Ride } from '../src/types';
+import { Profile, Ride, RideSummary } from '../src/types';
 
 function rideAt(local: Date): Ride {
   return {
@@ -166,13 +166,12 @@ describe('Bluetooth bridge telemetry after the pedals or the link stop', () => {
 describe('Ghost rider source', () => {
   it('only replays rides on this route, skips demo rides, and picks an adult for Dad', async () => {
     const { pickGhostRide } = await import('../src/engine/ghost');
-    const sample = { t: 0, power: 0, cadence: 0, hr: null, resistance: null, speedMps: 0, distanceM: 0, lat: 0, lon: 0, elevationM: 0, gradePct: 0 };
-    const mk = (id: string, profileId: string, routeId: string): Ride => ({
+    const mk = (id: string, profileId: string, routeId: string): RideSummary => ({
       ...rideAt(day(2026, 12, 1)),
       id,
       profileId,
       routeId,
-      samples: [sample],
+      sampleCount: 1,
     });
     const profiles = [
       { id: 'dad', kidMode: false },
