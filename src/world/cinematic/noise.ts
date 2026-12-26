@@ -1,6 +1,18 @@
 import * as THREE from 'three';
 import { seededRandom } from './field';
 
+/** Pixels of the textures below, painted once and shared by every world. */
+export const painted: Record<string, Uint8Array<ArrayBuffer>> = {};
+/** Paints whatever is not painted yet; meant for a worker. */
+export function paintNoise(): Record<string, Uint8Array<ArrayBuffer>> {
+  return {
+    surface: surfaceNoisePixels(),
+    water: waterNormalsPixels(),
+    cloud: cloudNoisePixels(),
+    rock: rockPixels(),
+  };
+}
+
 /** Tileable gradient noise on a `period`-cell torus. */
 function tilePerlin(seed: number, period: number, dims: 2 | 3) {
   const rand = seededRandom(seed);
@@ -50,6 +62,15 @@ function tileWorley(seed: number, period: number) {
 
 /** R: billowy cloud shape. G: finer billows that eat its edges. */
 export function createCloudNoise(): THREE.Data3DTexture {
+  const n = 48, data = (painted.cloud ??= cloudNoisePixels());
+  const tex = new THREE.Data3DTexture(data, n, n, n);
+  tex.format = THREE.RGFormat;
+  tex.minFilter = tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = tex.wrapT = tex.wrapR = THREE.RepeatWrapping;
+  tex.needsUpdate = true;
+  return tex;
+}
+function cloudNoisePixels(): Uint8Array<ArrayBuffer> {
   const n = 48;
   const p1 = tilePerlin(3, 4, 3), p2 = tilePerlin(4, 8, 3), p3 = tilePerlin(5, 16, 3);
   const w1 = tileWorley(6, 4), w2 = tileWorley(7, 8), w3 = tileWorley(8, 16);
@@ -62,16 +83,15 @@ export function createCloudNoise(): THREE.Data3DTexture {
     data[o++] = 255 * Math.max(0, Math.min(1, per * 0.55 + (a * 0.625 + b * 0.25 + c * 0.125) * 0.62));
     data[o++] = 255 * Math.max(0, Math.min(1, b * 0.6 + c * 0.4));
   }
-  const tex = new THREE.Data3DTexture(data, n, n, n);
-  tex.format = THREE.RGFormat;
-  tex.minFilter = tex.magFilter = THREE.LinearFilter;
-  tex.wrapS = tex.wrapT = tex.wrapR = THREE.RepeatWrapping;
-  tex.needsUpdate = true;
-  return tex;
+  return data;
 }
 
 /** RG: slopes of a rough surface (for normals). B: soft fbm. A: sharper crackle. */
 export function createSurfaceNoise(): THREE.DataTexture {
+  const n = 512, data = (painted.surface ??= surfaceNoisePixels());
+  return repeatTexture(data, n);
+}
+function surfaceNoisePixels(): Uint8Array<ArrayBuffer> {
   const n = 512;
   const oct = [8, 16, 32, 64, 128].map((p, i) => tilePerlin(20 + i, p, 2));
   const h = new Float32Array(n * n), ridge = new Float32Array(n * n);
@@ -98,7 +118,7 @@ export function createSurfaceNoise(): THREE.DataTexture {
     data[i * 4 + 2] = 255 * Math.max(0, Math.min(1, 0.5 + h[i] * 0.72));
     data[i * 4 + 3] = 255 * Math.max(0, Math.min(1, ridge[i]));
   }
-  return repeatTexture(data, n);
+  return data;
 }
 
 /** Tileable water ripples as slopes in RG, height in B: a sum of many wind-aligned waves. */
@@ -107,6 +127,10 @@ export function createSurfaceNoise(): THREE.DataTexture {
  * with dark joints between. RG = slope, B = tone, A = 1 in open rock and 0 in the cracks.
  */
 export function createRockTexture(): THREE.DataTexture {
+  const n = 512, data = (painted.rock ??= rockPixels());
+  return repeatTexture(data, n);
+}
+function rockPixels(): Uint8Array<ArrayBuffer> {
   const n = 512, h = new Float32Array(n * n), tone = new Float32Array(n * n), crack = new Float32Array(n * n).fill(1);
   const layers: Array<[cells: number, amp: number, stretch: number]> = [[5, 1, 1.5], [11, 0.5, 1.3], [27, 0.22, 1], [61, 0.09, 1]];
   layers.forEach(([cells, amp, stretch], li) => {
@@ -143,10 +167,14 @@ export function createRockTexture(): THREE.DataTexture {
     data[o * 4 + 2] = to8(0.55 + tone[o]);
     data[o * 4 + 3] = to8(crack[o]);
   }
-  return repeatTexture(data, n);
+  return data;
 }
 
 export function createWaterNormals(): THREE.DataTexture {
+  const n = 256, data = (painted.water ??= waterNormalsPixels());
+  return repeatTexture(data, n);
+}
+function waterNormalsPixels(): Uint8Array<ArrayBuffer> {
   const n = 256;
   const rand = seededRandom(77);
   const waves = Array.from({ length: 52 }, () => {
@@ -178,7 +206,7 @@ export function createWaterNormals(): THREE.DataTexture {
     data[i * 4 + 2] = 127.5 + (127.5 * hh[i]) / mh;
     data[i * 4 + 3] = 255;
   }
-  return repeatTexture(data, n);
+  return data;
 }
 
 function repeatTexture(data: Uint8Array, n: number): THREE.DataTexture {

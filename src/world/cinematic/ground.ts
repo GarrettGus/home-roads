@@ -100,8 +100,8 @@ function tileIndex(): THREE.BufferAttribute {
   return new THREE.BufferAttribute(new Uint16Array(idx), 1);
 }
 
-/** Uploads the height grid and its slopes, for the sun-occlusion, water and terrain shaders. */
-export function createFieldTextures(field: TerrainField): { height: THREE.DataTexture; normal: THREE.DataTexture } {
+/** The height grid and its slopes as texture pixels. */
+export function fieldPixels(field: TerrainField): { half: Uint16Array<ArrayBuffer>; nor: Uint8Array<ArrayBuffer> } {
   const { n, h, cell } = field;
   const half = new Uint16Array(n * n), nor = new Uint8Array(n * n * 2);
   for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
@@ -113,6 +113,11 @@ export function createFieldTextures(field: TerrainField): { height: THREE.DataTe
     nor[k * 2] = Math.round(127.5 + 127.5 * dx * l);
     nor[k * 2 + 1] = Math.round(127.5 + 127.5 * dz * l);
   }
+  return { half, nor };
+}
+
+/** Uploads the height grid and its slopes, for the sun-occlusion, water and terrain shaders. */
+export function createFieldTextures(n: number, { half, nor }: ReturnType<typeof fieldPixels>): { height: THREE.DataTexture; normal: THREE.DataTexture } {
   const height = new THREE.DataTexture(half, n, n, THREE.RedFormat, THREE.HalfFloatType);
   height.minFilter = height.magFilter = THREE.LinearFilter;
   height.needsUpdate = true;
@@ -372,7 +377,10 @@ export function createTerrainMeshes(tiles: TileData[], mat: THREE.Material): THR
 /* ------------------------------- road ------------------------------- */
 
 /** Asphalt across 7.6 m x 15.2 m of road: aggregate, tyre polish, patches, cracks, paint. */
-export function createAsphaltTextures(anisotropy: number): { map: THREE.CanvasTexture; normal: THREE.DataTexture; rough: THREE.CanvasTexture } {
+export interface AsphaltTextures { map: THREE.CanvasTexture; normal: THREE.DataTexture; rough: THREE.CanvasTexture }
+
+/** Pauses between short stretches of work; see inSlices(). */
+export function* paintAsphalt(anisotropy: number): Generator<void, AsphaltTextures> {
   const W = 1024, H = 2048;
   let seed = 9;
   const rnd = (): number => {
@@ -401,6 +409,7 @@ export function createAsphaltTextures(anisotropy: number): { map: THREE.CanvasTe
       m.fillRect(x - s, y + oy - s, s * 2, s * 2);
     }
   }
+  yield;
   for (const cx of [0.17, 0.35, 0.65, 0.83]) {
     const g = m.createLinearGradient(cx * W - 62, 0, cx * W + 62, 0);
     g.addColorStop(0, 'rgba(20,20,24,0)');
@@ -437,24 +446,31 @@ export function createAsphaltTextures(anisotropy: number): { map: THREE.CanvasTe
     m.fillStyle = 'rgba(70,70,74,0.55)';
     for (let i = 0; i < (w * h) / 60; i++) m.fillRect(x + rnd() * w, y + rnd() * h, 1 + rnd() * 3, 1 + rnd() * 5);
   };
+  yield;
   paint(44, 0, 17, H);
+  yield;
   paint(W - 61, 0, 17, H);
+  yield;
   paint(W / 2 - 8, 120, 16, H * 0.28);
   paint(W / 2 - 8, 120 + H / 2, 16, H * 0.28);
+  yield;
   const img = m.getImageData(0, 0, W, H);
   for (let i = 0; i < W * H; i++) {
+    if (i % (W * 32) === 0) yield;
     const v = (rnd() + rnd() - 1) * 34 + (rnd() > 0.965 ? 34 : 0);
     img.data[i * 4] += v;
     img.data[i * 4 + 1] += v * 0.98;
     img.data[i * 4 + 2] += v * 0.95;
   }
   m.putImageData(img, 0, 0);
+  yield;
 
   const map = new THREE.CanvasTexture(mc);
   map.colorSpace = THREE.SRGBColorSpace;
   const rough = new THREE.CanvasTexture(rc);
   const n = 256, hgt = new Float32Array(n * n), nd = new Uint8Array(n * n * 4);
   for (let i = 0; i < n * n; i++) hgt[i] = rnd() ** 2;
+  yield;
   for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
     const a = hgt[y * n + ((x + 1) % n)] - hgt[y * n + ((x + n - 1) % n)], b = hgt[((y + 1) % n) * n + x] - hgt[((y + n - 1) % n) * n + x];
     const o = (y * n + x) * 4;

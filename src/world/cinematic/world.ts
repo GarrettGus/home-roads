@@ -4,17 +4,18 @@ import { CinematicAssets } from './assets';
 import { clamp, lerp, seededRandom } from './field';
 import { cinematize, createCineUniforms } from './glsl';
 import { Meadow } from './grass';
-import { RoadStation, createAsphaltTextures, createFieldTextures, createGroundMaterial, createRoadMesh, createSunBlockTarget, createTerrainMeshes, renderSunBlock } from './ground';
+import { RoadStation, createGroundMaterial, createRoadMesh, createSunBlockTarget, createTerrainMeshes, renderSunBlock } from './ground';
 import { WORLD_LOOKS, tintVector } from './looks';
 import { createRockTexture, createSurfaceNoise, createWaterNormals } from './noise';
 import { CinematicPost } from './post';
 import { CinematicRider } from './rider';
-import { CinematicSky, lookFor } from './sky';
+import { CinematicSky, SkyLook, lookFor } from './sky';
 import {
   PlainPalette, buildArchBridge, buildBalloon, buildChapel, buildFlock, buildHouse, buildLighthouse, buildParapets, buildSailboat,
-  buildViaduct, buildWaterfall, createPlainMaterial, createStoneMaterial, createStoneTextures, rockArchGeometry, stackGeometry, traceStream,
+  buildViaduct, buildWaterfall, createPlainMaterial, createStoneMaterial, rockArchGeometry, stackGeometry, traceStream,
 } from './structures';
-import { CinematicForest, createForestTexture } from './trees';
+import { inSlices, nextTask } from './slices';
+import { CinematicForest } from './trees';
 import { CinematicWater } from './water';
 
 export interface CinematicQuality {
@@ -50,6 +51,8 @@ export interface CinematicFrame {
   flyDistanceM: number | null;
 }
 
+/** The part of three's WebGLProgram that its types leave out. */
+interface Program { isReady(): boolean; getUniforms(): unknown; getAttributes(): unknown }
 interface PathPose { x: number; y: number; z: number; fx: number; fz: number; grade: number }
 
 /** One invented place: land, sky, water, plants, buildings, riders and the camera that films them. */
@@ -57,25 +60,24 @@ export class CinematicWorld {
   readonly scene = new THREE.Scene();
   readonly camera = new THREE.PerspectiveCamera(50, 1.7, 0.6, 42000);
   private u = createCineUniforms();
-  private sky: CinematicSky;
-  private water: CinematicWater;
-  private post: CinematicPost;
-  private forest: CinematicForest;
-  private meadow: Meadow;
+  private sky!: CinematicSky;
+  private water!: CinematicWater;
+  private post!: CinematicPost;
+  private forest!: CinematicForest;
+  private meadow!: Meadow;
   private sun = new THREE.DirectionalLight(0xffffff, 1);
   private hemi = new THREE.HemisphereLight(0xffffff, 0x444444, Math.PI);
   private blockRT = createSunBlockTarget();
-  private heightTex: THREE.Texture;
   private rider!: CinematicRider;
-  private ghost: CinematicRider;
+  private ghost!: CinematicRider;
   private glow!: THREE.MeshBasicMaterial;
   private balloonGlow = { value: 0 };
-  private flock: THREE.InstancedMesh;
+  private flock!: THREE.InstancedMesh;
   private flockAt = new THREE.Vector3();
   private balloons: Array<{ o: THREE.Object3D; home: THREE.Vector3; phase: number }> = [];
   private boats: Array<{ o: THREE.Object3D; home: THREE.Vector3; phase: number }> = [];
   private beam: THREE.Group | null = null;
-  private snow: THREE.Points;
+  private snow!: THREE.Points;
   private disposables: Array<{ dispose(): void }> = [];
   private wheel = 0;
   private crank = 0;
@@ -87,24 +89,51 @@ export class CinematicWorld {
   private slow = 0;
   private fast = 0;
   private scale: number;
+  private readonly fullScale: number;
   private total: number;
   private env: { weather: WeatherPreset; time: TimeOfDayPreset } | null = null;
   private envStale = false;
 
-  constructor(private renderer: THREE.WebGLRenderer, private assets: CinematicAssets, private route: Route, riderColor: string, private quality = defaultQuality()) {
+  constructor(private renderer: THREE.WebGLRenderer, private assets: CinematicAssets, readonly route: Route, private riderColor: string, private quality = defaultQuality()) {
+    this.scale = this.fullScale = quality.scale;
+    this.total = assets.stations[assets.stations.length - 1].d;
+  }
+
+  /**
+   * Builds the world without ever holding the page up for long. Resolves to false, with
+   * the world unusable, once `live` turns false; dispose() is the caller's job either way.
+   * @param env read late, so a change of weather while loading counts
+   */
+  async open(env: () => [WeatherPreset, TimeOfDayPreset], live: () => boolean): Promise<boolean> {
+    if ((await inSlices(this.build(), live)) === null) return false;
+    const [weather, time] = env(), look = lookFor(this.assets.id, weather, time);
+    await this.sky.bakeSoon(look);
+    if (!live()) return false;
+    this.env = { weather, time };
+    this.shine(look, weather, time);
+    if ((await inSlices(this.compile(), live)) === null) return false;
+    // Drivers compile in the background; asking for a result early would stall the page.
+    const programs = (this.renderer.info.programs ?? []) as unknown as Program[];
+    for (let i = 0; i < 1000 && programs.some((p) => !p.isReady()); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      if (!live()) return false;
+    }
+    return (await inSlices(this.settle([...programs]), live)) !== null;
+  }
+
+  private *build(): Generator<void, true> {
+    const { renderer, assets, route, quality } = this;
     const { field, stations: st, id, tex } = assets, u = this.u, look = WORLD_LOOKS[id], scene = this.scene;
-    this.scale = quality.scale;
-    this.total = st[st.length - 1].d;
     u.uNoiseTex.value = createSurfaceNoise();
+    yield;
     const waves = createWaterNormals();
-    const ft = createFieldTextures(field);
-    this.heightTex = ft.height;
-    u.uHeightTex.value = ft.height;
-    u.uNormalTex.value = ft.normal;
-    u.uForestTex.value = createForestTexture(field, assets.spots, assets.rule);
+    u.uHeightTex.value = assets.height;
+    u.uNormalTex.value = assets.normal;
+    u.uForestTex.value = assets.forest;
     u.uSunBlock.value = this.blockRT.texture;
     u.uWorld.value.set(field.minX, field.minZ, 1 / field.size, field.waterY);
-    this.disposables.push(u.uNoiseTex.value, waves, ft.height, ft.normal, u.uForestTex.value, this.blockRT);
+    this.disposables.push(u.uNoiseTex.value, waves, assets.height, assets.normal, assets.forest, this.blockRT);
+    yield;
 
     this.sky = new CinematicSky(renderer, u, quality.skyWidth);
     scene.add(this.sky.dome, this.sun, this.sun.target, this.hemi);
@@ -115,13 +144,22 @@ export class CinematicWorld {
     this.sun.shadow.normalBias = 0.06;
     Object.assign(this.sun.shadow.camera, { left: -78, right: 78, top: 78, bottom: -78, near: 1, far: 900 });
 
+    yield;
+
     // Land
     const groundTex = { grass: tex.grass, dirt: tex.dirt, rock: createRockTexture() };
     this.own(groundTex.rock);
+    const { asphalt, stone: stoneTex } = assets;
+    const plants = assets.used.flatMap((k) => [tex[`bark-${assets.kinds[k].bark}-color`], tex[`bark-${assets.kinds[k].bark}-normal`], tex[`leaf-${assets.kinds[k].leaf}`]]);
+    for (const t of new Set([u.uNoiseTex.value, waves, assets.height, assets.normal, assets.forest, ...Object.values(groundTex), ...Object.values(asphalt), ...Object.values(stoneTex), ...plants])) {
+      renderer.initTexture(t as THREE.Texture);
+      yield;
+    }
     const groundMat = createGroundMaterial(u, look.ground, groundTex, true);
     const rockMat = createGroundMaterial(u, look.ground, groundTex, false);
     this.own(groundMat, rockMat);
     this.addOwned(createTerrainMeshes(assets.tiles, groundMat));
+    yield;
     for (const r of assets.rocks) {
       const m = new THREE.Mesh(r.arch ? rockArchGeometry(r.seed, r.radius * 1.5, r.height, r.radius * 0.24) : stackGeometry(r.seed, r.height, r.radius, false), rockMat);
       m.position.set(r.x, field.waterY, r.z);
@@ -129,10 +167,10 @@ export class CinematicWorld {
       m.castShadow = m.receiveShadow = true;
       m.layers.enable(2);
       this.addOwned(m);
+      yield;
     }
 
     // Road
-    const asphalt = createAsphaltTextures(Math.min(16, renderer.capabilities.getMaxAnisotropy()));
     const roadMat = cinematize(
       new THREE.MeshStandardMaterial({ map: asphalt.map, normalMap: asphalt.normal, roughnessMap: asphalt.rough, roughness: 0.92, metalness: 0 }),
       u,
@@ -158,12 +196,13 @@ export class CinematicWorld {
     );
     this.own(asphalt.map, asphalt.normal, asphalt.rough, roadMat);
     this.addOwned(createRoadMesh(st, roadMat));
+    yield;
 
     // Things people built
-    const stoneTex = createStoneTextures();
     const stone = createStoneMaterial(u, stoneTex);
     this.own(stoneTex.map, stoneTex.normal, stone);
     this.addOwned(buildParapets(st, field, stone));
+    yield;
     const plain = (c: number): THREE.MeshLambertMaterial => {
       const m = createPlainMaterial(u, c);
       this.own(m);
@@ -175,20 +214,25 @@ export class CinematicWorld {
     const concrete = plain(0xb9ae9b);
     for (const [a, b] of assets.data.bridges) {
       this.addOwned(id === 'aurelia-pass' ? buildViaduct(st, { from: a, to: b }, field, stone) : buildArchBridge(st, { from: a, to: b }, field, concrete));
+      yield;
     }
-    if (id === 'aurelia-pass') this.furnishAurelia(palette);
-    else this.furnishCelestra(palette);
+    yield* id === 'aurelia-pass' ? this.furnishAurelia(palette) : this.furnishCelestra(palette);
     this.addGantry(3, 'START', route.name, palette);
+    yield;
     this.addGantry(st.length - 4, 'FINISH', route.finishLandmark ?? route.name, palette);
+    yield;
 
     // Water
     this.water = new CinematicWater(u, look.water, field.waterY, waves);
     scene.add(this.water.mesh);
+    yield;
 
     // Plants
     this.forest = new CinematicForest(renderer, u, assets.kinds, assets.used.map((k) => tintVector(look.tints[assets.kinds[k].name])), tex, assets.spots, assets.used);
+    yield* this.forest.build();
     this.meadow = new Meadow(field, u, look.meadow, quality.grass);
     scene.add(this.forest.group, this.meadow.group);
+    yield;
 
     this.flock = buildFlock(u, 16, id === 'aurelia-pass' ? 0x17181c : 0xeceae4);
     this.addOwned(this.flock);
@@ -196,7 +240,9 @@ export class CinematicWorld {
     this.snow = this.createSnow();
     scene.add(this.snow);
 
-    this.setRiderColor(riderColor);
+    yield;
+    this.setRiderColor(this.riderColor);
+    yield;
     const ghostMat = new THREE.MeshBasicMaterial({ color: 0x5fd0ff, transparent: true, opacity: 0.3, depthWrite: false });
     this.own(ghostMat);
     this.ghost = new CinematicRider('#5fd0ff', () => ghostMat);
@@ -205,6 +251,47 @@ export class CinematicWorld {
     scene.add(this.ghost.group);
 
     this.post = new CinematicPost(renderer, scene, this.camera, quality.samples);
+    return true;
+  }
+
+  /** Asks for every shader the first frame needs, one material at a time. */
+  private *compile(): Generator<void, true> {
+    const seen = new Set<string>(), todo: THREE.Mesh[] = [];
+    this.scene.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.material) return;
+      const key = `${(m.material as THREE.Material).uuid}:${(o as THREE.InstancedMesh).isInstancedMesh ?? false}`;
+      if (!seen.has(key)) todo.push(m);
+      seen.add(key);
+    });
+    for (const m of todo) {
+      // Shaders for a buffer differ from shaders for the screen.
+      this.renderer.setRenderTarget(this.blockRT);
+      this.renderer.compile(m, this.camera, this.scene);
+      this.renderer.setRenderTarget(null);
+      yield;
+    }
+    return true;
+  }
+
+  /** Collects the finished shaders, which the first frame would otherwise do all at once. */
+  private *settle(programs: Program[]): Generator<void, true> {
+    for (const p of programs) {
+      p.getUniforms();
+      p.getAttributes();
+      yield;
+    }
+    return true;
+  }
+
+  /** Back to the state of a freshly opened world, for another ride through the same place. */
+  restart(): void {
+    this.camFresh = false;
+    this.lastMode = '';
+    this.wheel = this.crank = this.slow = this.fast = this.stalls = 0;
+    this.u.uTime.value = 0;
+    this.flockAt.set(0, 0, 0);
+    this.scale = this.quality.scale = this.fullScale;
   }
 
   private own(...d: Array<{ dispose(): void }>): void {
@@ -244,18 +331,23 @@ export class CinematicWorld {
     this.addOwned(o);
   }
 
-  private furnishAurelia(pal: PlainPalette): void {
+  private *furnishAurelia(pal: PlainPalette): Generator<void, void> {
     const { field } = this.assets, rnd = seededRandom(12);
     const timber = createPlainMaterial(this.u, 0x5b3c26), lime = createPlainMaterial(this.u, 0xd8cfbd);
     this.own(timber, lime);
     // Hamlet where the lake road leaves the shore for the viaduct.
     this.place(buildChapel(pal), this.site(0.205, -46), Math.PI / 2, 0.3);
+    yield;
     for (const [f, o] of [[0.196, 34], [0.2, 62], [0.207, 38], [0.2125, 70], [0.216, 36], [0.19, -34]]) {
       this.place(buildHouse(pal, 7 + rnd() * 2.5, 9 + rnd() * 4, 3.4 + rnd() * 1.4, rnd() < 0.5 ? timber : rnd() < 0.5 ? lime : pal.stone), this.site(f, o, 0.004), (rnd() - 0.5) * 0.5 + (rnd() < 0.5 ? Math.PI / 2 : 0), 0.2);
+      yield;
     }
     // Refuge at the end of the climb.
     this.place(buildHouse(pal, 11, 18, 5, pal.stone), this.site(0.988, 26, 0.008), Math.PI / 2, 0.2);
-    for (const [x, z, w] of [[180, -3350, 20], [-520, -3150, 26], [2050, -3800, 14]]) this.addFall(x, z, w);
+    for (const [x, z, w] of [[180, -3350, 20], [-520, -3150, 26], [2050, -3800, 14]]) {
+      this.addFall(x, z, w);
+      yield;
+    }
     const paint = [[0xc8402a, 0xf0c23c, 0xf3ead6], [0x2f6f9f, 0xf3ead6, 0xe07b2c], [0x7a2f63, 0xe9a13a, 0xf6e7c8], [0x2e7d5b, 0xf2dfa8, 0xc8402a], [0xe07b2c, 0xf6e7c8, 0x2f4f7f]];
     [[900, 170, -760], [1650, 260, -1150], [350, 330, -1300], [2150, 210, -1500], [1300, 420, -1750]].forEach(([x, y, z], i) => {
       const b = buildBalloon(this.u, paint[i], this.balloonGlow);
@@ -267,7 +359,7 @@ export class CinematicWorld {
     this.boats.push({ o: boat, home: new THREE.Vector3(1050, field.waterY, -560), phase: 0.4 });
   }
 
-  private furnishCelestra(pal: PlainPalette): void {
+  private *furnishCelestra(pal: PlainPalette): Generator<void, void> {
     const { field, stations: st } = this.assets, rnd = seededRandom(21);
     const wash = [0xe9e4d8, 0xe6d2b0, 0xd9e0df, 0xe8c9b4].map((c) => createPlainMaterial(this.u, c));
     this.own(...wash);
@@ -279,6 +371,7 @@ export class CinematicWorld {
       const x = wx + dx, z = wz + dz, d = Math.hypot(dx, dz);
       if (d < best && field.raw(x, z) > end.y - 26 && field.flatness(x, z, 12) > 0.92 && field.roadDistance(x, z) > 40) best = d, lx = x, lz = z;
     }
+    yield;
     const light = buildLighthouse(pal);
     light.position.set(lx, field.height(lx, lz) - 0.4, lz);
     this.addOwned(light);
@@ -293,12 +386,14 @@ export class CinematicWorld {
     for (let i = 0; i < 19; i++) {
       const f = 0.622 + (i / 19) * 0.062 + (rnd() - 0.5) * 0.002, side = (i % 3 === 0 ? 58 : 27) + rnd() * 12;
       this.place(buildHouse(pal, 6.5 + rnd() * 2, 8.5 + rnd() * 4, 3.3 + (rnd() < 0.35 ? 2.7 : 0), wash[Math.floor(rnd() * 4)]), this.site(f, side, 0.0015), (rnd() - 0.5) * 0.3 + (rnd() < 0.6 ? Math.PI / 2 : 0), 0.15);
+      yield;
     }
     this.place(buildHouse(pal, 8, 12, 3.6, pal.white), this.site(0.3, 60), 0.3, 0.2);
     // Creeks that reach the sea the short way.
     for (const f of [0.115, 0.285, 0.475, 0.8]) {
       const p = this.beside(f, -13);
       this.addFall(p.x, p.z, 7);
+      yield;
     }
     for (const [f, off, ph] of [[0.2, 900, 0], [0.42, 1300, 2], [0.6, 700, 3], [0.66, 980, 4.4], [0.82, 1200, 1]]) {
       const s = st[Math.round(f * (st.length - 1))], b = buildSailboat(this.u);
@@ -415,6 +510,8 @@ export class CinematicWorld {
   }
 
   setRiderColor(hex: string): void {
+    if (this.rider && this.riderColor === hex) return;
+    this.riderColor = hex;
     const u = this.u;
     if (this.rider) {
       this.scene.remove(this.rider.group);
@@ -431,9 +528,15 @@ export class CinematicWorld {
   }
 
   private applyEnvironment(weather: WeatherPreset, time: TimeOfDayPreset): void {
-    const { id, field } = this.assets, u = this.u, look = lookFor(id, weather, time), base = WORLD_LOOKS[id];
+    const { id } = this.assets, look = lookFor(id, weather, time);
     this.sky.bake(look);
-    renderSunBlock(this.renderer, this.blockRT, field, this.heightTex, this.sky.sunDir);
+    this.shine(look, weather, time);
+  }
+
+  /** Lights the land from the sky just painted. */
+  private shine(look: SkyLook, weather: WeatherPreset, time: TimeOfDayPreset): void {
+    const { id, field } = this.assets, u = this.u, base = WORLD_LOOKS[id];
+    renderSunBlock(this.renderer, this.blockRT, field, this.assets.height, this.sky.sunDir);
     this.sun.color.copy(this.sky.sunLight);
     u.uSunCol.value.copy(this.sky.sunLight);
     this.hemi.color.copy(this.sky.ambientUp);
@@ -661,15 +764,9 @@ export class CinematicWorld {
     }
   }
 
+  /** Also for a world that was given up halfway. */
   dispose(): void {
-    this.rider.dispose();
-    this.ghost.dispose();
-    this.sky.dispose();
-    this.water.dispose();
-    this.post.dispose();
-    this.forest.dispose();
-    this.meadow.dispose();
-    this.flock.dispose();
+    for (const part of [this.rider, this.ghost, this.sky, this.water, this.post, this.forest, this.meadow, this.flock] as Array<{ dispose(): void } | undefined>) part?.dispose();
     this.sun.dispose();
     for (const d of new Set(this.disposables)) d.dispose();
     this.scene.clear();

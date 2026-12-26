@@ -44,7 +44,10 @@ class Builder {
 }
 
 /** Coursed rubble stone: 2.5 m x 2.5 m, as colour plus a matching normal map. */
-export function createStoneTextures(): { map: THREE.CanvasTexture; normal: THREE.CanvasTexture } {
+export interface StoneTextures { map: THREE.CanvasTexture; normal: THREE.CanvasTexture }
+
+/** Pauses between short stretches of work; see inSlices(). */
+export function* paintStone(): Generator<void, StoneTextures> {
   const S = 1024, rnd = seededRandom(31);
   const mk = (fill: string): [HTMLCanvasElement, CanvasRenderingContext2D] => {
     const c = document.createElement('canvas');
@@ -87,9 +90,13 @@ export function createStoneTextures(): { map: THREE.CanvasTexture; normal: THREE
     }
     y += rowH;
   }
-  const mi = m.getImageData(0, 0, S, S), hi = h.getImageData(0, 0, S, S);
+  yield;
+  const mi = m.getImageData(0, 0, S, S);
+  yield;
+  const hi = h.getImageData(0, 0, S, S);
   const H = new Float32Array(S * S);
   for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
+    if (i === 0 && j % 32 === 0) yield;
     const k = j * S + i;
     const n = valueNoise(i / 9, j / 9) * 0.5 + valueNoise(i / 3.1, j / 3.1) * 0.3 + valueNoise(i / 34, j / 34) * 0.5;
     H[k] = hi.data[k * 4] / 255 + n * 0.3;
@@ -102,6 +109,7 @@ export function createStoneTextures(): { map: THREE.CanvasTexture; normal: THREE
   m.putImageData(mi, 0, 0);
   const out = h.createImageData(S, S);
   for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
+    if (i === 0 && j % 64 === 0) yield;
     const a = H[j * S + ((i + S - 1) % S)] - H[j * S + ((i + 1) % S)], b = H[((j + 1) % S) * S + i] - H[((j + S - 1) % S) * S + i];
     const o = (j * S + i) * 4;
     out.data[o] = clamp(127.5 + a * 210, 0, 255);
