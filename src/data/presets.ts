@@ -1,4 +1,4 @@
-import { BadgeDef, CinematicWorldId, Profile, Ride, Route, Workout, WorkoutStep } from '../types';
+import { BadgeDef, CinematicWorldId, Profile, RideTotals, Route, Workout, WorkoutStep } from '../types';
 import { localXZToLatLon, processRawRoute, RawWaypoint } from '../engine/routeProcessor';
 import { startOfWeekMonday } from '../engine/zones';
 // Single source for the curated routes' waypoints; scripts/fetch-corridor-osm.mjs reads it too.
@@ -294,7 +294,7 @@ export function localDayKey(iso: string): string {
 }
 
 /** True when some Monday-to-Sunday week holds rides on at least 3 different days. */
-export function hasThreeRideDaysInOneWeek(rides: Ride[]): boolean {
+export function hasThreeRideDaysInOneWeek(rides: RideTotals[]): boolean {
   const daysByWeek = new Map<number, Set<string>>();
   for (const r of rides) {
     const weekStart = startOfWeekMonday(new Date(r.startTime)).getTime();
@@ -310,7 +310,7 @@ export function hasThreeRideDaysInOneWeek(rides: Ride[]): boolean {
  * Consecutive days ridden, counting back from today (or from yesterday, so the
  * streak holds until today is over). A streak that ended earlier is 0.
  */
-export function computeStreakDays(rides: Ride[], now = new Date()): number {
+export function computeStreakDays(rides: RideTotals[], now = new Date()): number {
   const rideDays = new Set(rides.map((r) => localDayKey(r.startTime)));
   if (rideDays.size === 0) return 0;
 

@@ -210,6 +210,12 @@ export interface Ride {
   powerZoneSeconds: Record<number, number>;
 }
 
+/** Everything about a ride except its 1 Hz recording. */
+export type RideTotals = Omit<Ride, 'samples'>;
+
+/** What the app keeps in memory for every ride; the samples stay in storage until one ride needs them. */
+export type RideSummary = RideTotals & { sampleCount: number };
+
 export interface WorkoutStep {
   label: string;
   durationSec: number;
@@ -278,5 +284,5 @@ export interface BadgeDef {
   title: string;
   description: string;
   icon: string;
-  check: (rides: Ride[], profile: Profile) => boolean;
+  check: (rides: RideTotals[], profile: Profile) => boolean;
 }
