@@ -1,5 +1,5 @@
 import { Decoder, Encoder, Profile, Stream, Utils } from '@garmin/fitsdk';
-import { Ride, Route } from '../types';
+import { Ride, RideSample, Route } from '../types';
 import { processRawRoute, RawWaypoint } from './routeProcessor';
 
 const DEG_TO_SEMICIRCLES = 2147483648 / 180;
@@ -11,12 +11,186 @@ function writeFitMesg(encoder: Encoder, mesg: Record<string, unknown> & { mesgNu
   encoder.writeMesg(mesg as unknown as FitMesgPayload);
 }
 
+const hasHeartRate = (s: RideSample): boolean => s.hr != null && s.hr > 0;
+
+function recordMesg(s: RideSample, startMs: number): Record<string, unknown> & { mesgNum: number } {
+  const rec: Record<string, unknown> & { mesgNum: number } = {
+    mesgNum: Profile.MesgNum.RECORD,
+    timestamp: Utils.convertDateToDateTime(new Date(startMs + Math.round(s.t * 1000))),
+    positionLat: Math.round(s.lat * DEG_TO_SEMICIRCLES),
+    positionLong: Math.round(s.lon * DEG_TO_SEMICIRCLES),
+    distance: Number(s.distanceM.toFixed(2)),
+    speed: Number(s.speedMps.toFixed(3)),
+    enhancedSpeed: Number(s.speedMps.toFixed(3)),
+    altitude: Number(s.elevationM.toFixed(1)),
+    enhancedAltitude: Number(s.elevationM.toFixed(1)),
+    power: Math.max(0, Math.round(s.power)),
+    cadence: Math.max(0, Math.min(254, Math.round(s.cadence))),
+    grade: Number(s.gradePct.toFixed(2)),
+  };
+  if (hasHeartRate(s)) {
+    rec.heartRate = Math.min(254, Math.round(s.hr as number));
+  }
+  return rec;
+}
+
+/** How the SDK stores the fields of recordMesg(), in order: name, bytes, scale, offset. */
+const RECORD_LAYOUT: Array<[name: string, bytes: 1 | 2 | 4, scale: number, offset: number]> = [
+  ['timestamp', 4, 1, 0],
+  ['positionLat', 4, 1, 0],
+  ['positionLong', 4, 1, 0],
+  ['distance', 4, 100, 0],
+  ['speed', 2, 1000, 0],
+  ['enhancedSpeed', 4, 1000, 0],
+  ['altitude', 2, 5, 500],
+  ['enhancedAltitude', 4, 5, 500],
+  ['power', 2, 1, 0],
+  ['cadence', 1, 1, 0],
+  ['grade', 2, 100, 0],
+  ['heartRate', 1, 1, 0],
+];
+const MAX_RECORD_BYTES = RECORD_LAYOUT.reduce((sum, [, bytes]) => sum + bytes, 1);
+
+/** Writes one record message at `pos` and returns the position after it. */
+function putRecord(view: DataView, pos: number, localNum: number, mesg: Record<string, unknown>): number {
+  view.setUint8(pos++, localNum);
+  for (const [name, bytes, scale, offset] of RECORD_LAYOUT) {
+    const value = mesg[name];
+    if (value === undefined) continue;
+    if (!Number.isFinite(value)) throw new Error(`${name} is not a finite number`);
+    const raw = scale === 1 ? (value as number) : Math.round(((value as number) + offset) * scale);
+    // The setters wrap, so negative numbers get their two's complement bytes.
+    if (bytes === 4) view.setUint32(pos, raw, true);
+    else if (bytes === 2) view.setUint16(pos, raw, true);
+    else view.setUint8(pos, raw);
+    pos += bytes;
+  }
+  return pos;
+}
+
+const CRC_TABLE = [
+  0x0000, 0xcc01, 0xd801, 0x1400, 0xf001, 0x3c00, 0x2800, 0xe401,
+  0xa001, 0x6c00, 0x7800, 0xb401, 0x5000, 0x9c01, 0x8801, 0x4400,
+];
+
+function fitCrc(bytes: Uint8Array, end: number): number {
+  let crc = 0;
+  for (let i = 0; i < end; i++) {
+    crc = (crc >> 4) ^ CRC_TABLE[crc & 15] ^ CRC_TABLE[bytes[i] & 15];
+    crc = (crc >> 4) ^ CRC_TABLE[crc & 15] ^ CRC_TABLE[bytes[i] >> 4];
+  }
+  return crc;
+}
+
+/** Finds the record messages of a FIT file: where each one ends and its local message number. */
+function findRecords(bytes: Uint8Array): Array<{ end: number; localNum: number }> {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const definitions: Array<{ mesgNum: number; size: number }> = [];
+  const records: Array<{ end: number; localNum: number }> = [];
+  let pos = bytes[0];
+  while (pos < bytes.length - 2) {
+    const localNum = bytes[pos] & 15;
+    if (bytes[pos] & 0x40) {
+      const fieldCount = bytes[pos + 5];
+      let size = 1;
+      for (let f = 0; f < fieldCount; f++) size += bytes[pos + 7 + f * 3];
+      definitions[localNum] = { mesgNum: view.getUint16(pos + 3, true), size };
+      pos += 6 + fieldCount * 3;
+    } else {
+      pos += definitions[localNum].size;
+      if (definitions[localNum].mesgNum === Profile.MesgNum.RECORD) records.push({ end: pos, localNum });
+    }
+  }
+  return records;
+}
+
 /**
- * Encodes a recorded Home Roads Ride into a standard binary Garmin FIT file (.fit)
+ * Has the SDK encode the ride with only the first sample of each shape (with and without
+ * heart rate), then writes the other samples into the gaps and redoes the length and CRCs.
+ */
+function encodeRideDirect(ride: Ride): Uint8Array {
+  const { samples } = ride;
+  const firsts = [samples.findIndex(hasHeartRate), samples.findIndex((s) => !hasHeartRate(s))]
+    .filter((i) => i >= 0)
+    .sort((a, b) => a - b);
+  const frame = encodeRideWithSdk({ ...ride, samples: firsts.map((i) => samples[i]) });
+  const records = findRecords(frame);
+  if (records.length !== firsts.length) throw new Error('Unexpected FIT records');
+
+  const out = new Uint8Array(frame.length + samples.length * MAX_RECORD_BYTES);
+  const view = new DataView(out.buffer);
+  const startMs = new Date(ride.startTime).getTime();
+  let pos = 0;
+  let copied = 0;
+  const copyFrame = (end: number) => {
+    out.set(frame.subarray(copied, end), pos);
+    pos += end - copied;
+    copied = end;
+  };
+  samples.forEach((s, i) => {
+    const first = firsts.indexOf(i);
+    if (first >= 0) {
+      copyFrame(records[first].end);
+    } else {
+      const { localNum } = records[hasHeartRate(s) === hasHeartRate(samples[0]) ? 0 : 1];
+      pos = putRecord(view, pos, localNum, recordMesg(s, startMs));
+    }
+  });
+  copyFrame(frame.length);
+
+  view.setUint32(4, pos - frame[0] - 2, true);
+  view.setUint16(12, fitCrc(out, 12), true);
+  view.setUint16(pos - 2, fitCrc(out, pos - 2), true);
+  return out.slice(0, pos);
+}
+
+/** Every field differs, both shapes repeat, and the last two samples overflow or go negative. */
+const PROBE_RIDE = {
+  startTime: '2026-01-02T03:04:05.678Z',
+  durationSec: 4,
+  distanceM: 40,
+  ascentM: 3,
+  avgPowerW: 200,
+  maxPowerW: 300,
+  avgCadenceRpm: 80,
+  avgHrBpm: 140,
+  avgSpeedMps: 8,
+  samples: [
+    { t: 0, power: 201, cadence: 81, hr: null, speedMps: 7.123, distanceM: 7.12, lat: 45.1, lon: -93.2, elevationM: 256.4, gradePct: 1.25 },
+    { t: 1, power: 212, cadence: 82, hr: 141, speedMps: 8.234, distanceM: 15.35, lat: 45.2, lon: -93.3, elevationM: 267.6, gradePct: 2.36 },
+    { t: 2.3, power: 70123, cadence: 300, hr: null, speedMps: 71.345, distanceM: 5e7, lat: -45.3, lon: 193.4, elevationM: 13579.8, gradePct: 456.78 },
+    { t: 3.4, power: -5, cadence: -6, hr: 299, speedMps: -1.234, distanceM: -5.67, lat: 45.4, lon: -93.5, elevationM: -678.9, gradePct: -3.47 },
+  ],
+} as unknown as Ride;
+
+/** Whether encodeRideDirect() still writes exactly what the installed SDK writes. */
+function directMatchesSdk(): boolean {
+  const expected = encodeRideWithSdk(PROBE_RIDE);
+  const actual = encodeRideDirect(PROBE_RIDE);
+  return actual.length === expected.length && actual.every((byte, i) => byte === expected[i]);
+}
+
+/**
+ * Encodes a recorded Home Roads Ride into a standard binary Garmin FIT file (.fit).
+ * The SDK searches its whole profile for every field of every sample, which freezes the
+ * page for seconds on a long ride, so the samples are written directly. Whenever that
+ * might not give the SDK's exact bytes, the SDK encodes the whole ride: slow but right.
+ */
+export function encodeRideToFit(ride: Ride): Uint8Array {
+  try {
+    if (directMatchesSdk()) return encodeRideDirect(ride);
+  } catch {
+    // Not encodable directly; the SDK decides whether it is encodable at all.
+  }
+  return encodeRideWithSdk(ride);
+}
+
+/**
+ * Encodes a ride with the Garmin SDK alone,
  * at 1 Hz with sport=cycling, subSport=virtual_activity, virtual GPS coordinates,
  * elevation, virtual speed, distance, power, cadence, and heart rate.
  */
-export function encodeRideToFit(ride: Ride): Uint8Array {
+export function encodeRideWithSdk(ride: Ride): Uint8Array {
   const encoder = new Encoder();
   const startDate = new Date(ride.startTime);
   const startFitTime = Utils.convertDateToDateTime(startDate);
@@ -61,25 +235,7 @@ export function encodeRideToFit(ride: Ride): Uint8Array {
 
   // 3. 1 Hz Record messages
   for (const s of ride.samples) {
-    const sampleDate = new Date(startDate.getTime() + Math.round(s.t * 1000));
-    const rec: Record<string, unknown> & { mesgNum: number } = {
-      mesgNum: Profile.MesgNum.RECORD,
-      timestamp: Utils.convertDateToDateTime(sampleDate),
-      positionLat: Math.round(s.lat * DEG_TO_SEMICIRCLES),
-      positionLong: Math.round(s.lon * DEG_TO_SEMICIRCLES),
-      distance: Number(s.distanceM.toFixed(2)),
-      speed: Number(s.speedMps.toFixed(3)),
-      enhancedSpeed: Number(s.speedMps.toFixed(3)),
-      altitude: Number(s.elevationM.toFixed(1)),
-      enhancedAltitude: Number(s.elevationM.toFixed(1)),
-      power: Math.max(0, Math.round(s.power)),
-      cadence: Math.max(0, Math.min(254, Math.round(s.cadence))),
-      grade: Number(s.gradePct.toFixed(2)),
-    };
-    if (s.hr != null && s.hr > 0) {
-      rec.heartRate = Math.min(254, Math.round(s.hr));
-    }
-    writeFitMesg(encoder, rec);
+    writeFitMesg(encoder, recordMesg(s, startDate.getTime()));
   }
 
   // 4. Timer stop event
