@@ -250,41 +250,6 @@ class HomeRoadsApp {
     if (defaultRoute) this.bakeInBackground(defaultRoute, 'curated-offline');
   }
 
-  private async reloadRides(): Promise<void> {
-    const { rides, missing } = await localStore.getRideSummaries();
-    this.addRides(rides);
-    this.indexRides(missing);
-  }
-
-  private addRides(rides: RideSummary[]): void {
-    const byId = new Map([...this.rides, ...rides].map((r) => [r.id, r]));
-    this.rides = [...byId.values()].sort(newestFirst);
-  }
-
-  /** Adds rides from an older version of the app in the background, newest first. */
-  private indexRides(missing: string[]): void {
-    const known = new Set(this.rides.map((r) => r.id));
-    const ids = missing.filter((id) => !known.has(id));
-    if (this.rideIndexing || ids.length === 0) return;
-    let first = true;
-    this.rideIndexing = localStore
-      .indexRides(ids, (rides) => {
-        this.addRides(rides);
-        // The newest rides fill this week's totals; the full list follows at the end.
-        if (first) this.renderRideTabs();
-        first = false;
-      })
-      .finally(() => {
-        this.rideIndexing = null;
-        this.renderRideTabs();
-      });
-  }
-
-  private renderRideTabs(): void {
-    const typing = document.activeElement?.matches('input, select, textarea');
-    if (this.activeTab === 'weekly' || (this.activeTab === 'profiles' && !typing)) this.render();
-  }
-
   private get activeProfile(): Profile {
     return (
       this.profiles.find((p) => p.id === this.settings.activeProfileId) ||
@@ -1659,6 +1624,42 @@ class HomeRoadsApp {
       t.hrBpm != null ? String(Math.round(t.hrBpm)) : '--',
       t.lastHrAt
     );
+  }
+
+  /* ========================= RIDE LIST ========================= */
+  private async reloadRides(): Promise<void> {
+    const { rides, missing } = await localStore.getRideSummaries();
+    this.addRides(rides);
+    this.indexRides(missing);
+  }
+
+  private addRides(rides: RideSummary[]): void {
+    const byId = new Map([...this.rides, ...rides].map((r) => [r.id, r]));
+    this.rides = [...byId.values()].sort(newestFirst);
+  }
+
+  /** Adds rides from an older version of the app in the background, newest first. */
+  private indexRides(missing: string[]): void {
+    const known = new Set(this.rides.map((r) => r.id));
+    const ids = missing.filter((id) => !known.has(id));
+    if (this.rideIndexing || ids.length === 0) return;
+    let first = true;
+    this.rideIndexing = localStore
+      .indexRides(ids, (rides) => {
+        this.addRides(rides);
+        // The newest rides fill this week's totals; the full list follows at the end.
+        if (first) this.renderRideTabs();
+        first = false;
+      })
+      .finally(() => {
+        this.rideIndexing = null;
+        this.renderRideTabs();
+      });
+  }
+
+  private renderRideTabs(): void {
+    const typing = document.activeElement?.matches('input, select, textarea');
+    if (this.activeTab === 'weekly' || (this.activeTab === 'profiles' && !typing)) this.render();
   }
 
   /* ========================= EXPORTS & SYNC ========================= */
