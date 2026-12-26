@@ -39,6 +39,8 @@ export const defaultQuality = (): CinematicQuality => ({
 
 export interface CinematicFrame {
   dt: number;
+  /** A paused scene ticking over slowly; says nothing about the speed of the GPU. */
+  idle: boolean;
   distanceM: number;
   speedMps: number;
   cadenceRpm: number;
@@ -572,6 +574,7 @@ export class CinematicWorld {
     cam.updateMatrixWorld();
 
     this.renderAt(flying ? this.camPos : at, flying ? new THREE.Vector3(p.fx, 0, p.fz).multiplyScalar(60) : new THREE.Vector3(p.fx, 0, p.fz).multiplyScalar(38), f.dt, yaw);
+    if (this.quality.adaptive && !f.idle) this.adapt(f.dt);
   }
 
   /** Free camera, used for stills. */
@@ -634,7 +637,6 @@ export class CinematicWorld {
 
     if (this.camera.position.y > this.assets.field.waterY + 0.5) this.water.renderMirror(this.renderer, this.scene, this.camera);
     this.post.render(time);
-    if (this.quality.adaptive && dt > 0) this.adapt(dt);
   }
 
   /** Trades resolution for smoothness on slower graphics hardware, and gives it back when there is room. */

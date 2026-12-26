@@ -12,6 +12,7 @@ import { sampleRouteAtDistance } from '../engine/routeProcessor';
 import { buildRibbonSections } from './roadRibbon';
 import { preparedCinematicWorld, prepareCinematicWorld } from './cinematic/assets';
 import { CinematicWorld } from './cinematic/world';
+import { FramePacer } from './framePacer';
 
 interface BuildingChunk {
   mesh: THREE.Mesh;
@@ -88,6 +89,8 @@ export class HomeRoadsWorldRenderer {
   private fpsAccum = 0;
   private fpsFrames = 0;
   public currentFps = 60;
+  private pacer = new FramePacer();
+  private wakeOnReturn = (): void => this.pacer.wake();
 
   // High-res PBR textures
   private facadeTextures: Record<BakedBuilding['kind'], THREE.CanvasTexture>;
@@ -188,6 +191,10 @@ export class HomeRoadsWorldRenderer {
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
+
+    // The browser may have dropped the last picture while the tab was hidden or the GPU was reset.
+    document.addEventListener('visibilitychange', this.wakeOnReturn);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.wakeOnReturn);
   }
 
   private createSkyDome(): THREE.Mesh {
@@ -270,6 +277,7 @@ export class HomeRoadsWorldRenderer {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.cinematic?.resize(w, h);
+    this.pacer.wake(); // resizing blanks the canvas
   }
 
   private disposeObjectTree(root: THREE.Object3D, skipTextures?: Set<THREE.Texture>): void {
@@ -299,11 +307,13 @@ export class HomeRoadsWorldRenderer {
     this.riderWheels = [];
     this.buildRiderAvatar(hex);
     this.scene.add(this.riderGroup);
+    this.pacer.wake();
   }
 
   public setCameraMode(mode: CameraMode): void {
     this.cameraMode = mode;
     this.camInitialized = false;
+    this.pacer.wake();
   }
 
   public setEnvironment(weather: WeatherPreset, timeOfDay: TimeOfDayPreset): void {
@@ -311,6 +321,7 @@ export class HomeRoadsWorldRenderer {
     this.timeOfDay = timeOfDay;
     this.applyAtmosphere();
     this.cinematic?.setEnvironment(weather, timeOfDay);
+    this.pacer.wake();
   }
 
   public startFlyThrough(startDist = 0): void {
@@ -329,6 +340,7 @@ export class HomeRoadsWorldRenderer {
     this.currentBake = bake;
     this.baseEle = route.points[0]?.ele ?? 250;
     this.camInitialized = false;
+    this.pacer.wake();
 
     // material.dispose() leaves its textures on the GPU. Free the per-world ones
     // (satellite photo, cloned bump map, sign canvases) but keep the shared set.
@@ -1529,23 +1541,28 @@ export class HomeRoadsWorldRenderer {
     this.recolorFoliage();
   }
 
+  /** Call on every display frame. While `paused`, a scene at rest is redrawn only now and then. */
   public updateRiderPosition(
     distanceM: number,
     speedMps: number,
     cadenceRpm: number,
-    ghostDistanceM: number | null
+    ghostDistanceM: number | null,
+    paused = false
   ): void {
     if (!this.currentRoute) return;
 
     const now = performance.now();
     const dt = Math.min(0.1, Math.max(0.001, (now - this.lastFrameTs) / 1000));
-    this.lastFrameTs = now;
+    this.lastFrameTs = now; // also on skipped frames, so waking up is never one long frame
+    if (!this.pacer.shouldDraw(now, dt, paused)) return;
     this.elapsedShaderSec += dt;
     this.skyUniforms.uTime.value = this.elapsedShaderSec;
     this.waterUniforms.uTime.value = this.elapsedShaderSec;
 
-    this.fpsAccum += dt;
-    this.fpsFrames++;
+    if (!this.pacer.idle) {
+      this.fpsAccum += dt;
+      this.fpsFrames++;
+    }
     if (this.fpsAccum >= 0.5) {
       this.currentFps = Math.round(this.fpsFrames / this.fpsAccum);
       this.fpsAccum = 0;
@@ -1558,6 +1575,7 @@ export class HomeRoadsWorldRenderer {
       }
       this.cinematic?.update({
         dt,
+        idle: this.pacer.idle,
         distanceM,
         speedMps,
         cadenceRpm,
@@ -1684,6 +1702,7 @@ export class HomeRoadsWorldRenderer {
 
   public dispose(): void {
     this.resizeObserver.disconnect();
+    document.removeEventListener('visibilitychange', this.wakeOnReturn);
     this.cinematic?.dispose();
     this.disposeObjectTree(this.worldGroup);
     this.disposeObjectTree(this.riderGroup);
