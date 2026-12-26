@@ -33,9 +33,12 @@ import {
   disconnectStravaOAuth,
   fetchStravaOAuthStatus,
   manualTokenRejectedMessage,
+  settlesWithin,
+  STRAVA_STATUS_WAIT_MS,
   stravaApiUrl,
   stravaOAuthErrorMessage,
   uploadFitViaStravaSession,
+  type StravaOAuthReturn,
   type StravaOAuthStatus,
 } from './engine/stravaAuth';
 import {
@@ -82,6 +85,10 @@ class HomeRoadsApp {
     athleteName: null,
     expiresAt: null,
   };
+  /** 'slow': no answer within STRAVA_STATUS_WAIT_MS. A late answer still moves it to 'known'. */
+  private stravaCheck: 'checking' | 'slow' | 'known' = 'checking';
+  /** Resolves when the status is known or the wait is over, whichever is first. */
+  private stravaCheckSettled: Promise<void> = Promise.resolve();
 
   private selectedRouteId = 'st-anthony-commute';
   private selectedWorkoutId = 'free-ride';
@@ -137,6 +144,8 @@ class HomeRoadsApp {
   }
 
   private async boot(): Promise<void> {
+    // Starts now but is never awaited here: the first screen must not depend on it.
+    const stravaStatus = fetchStravaOAuthStatus();
     await localStore.init();
     const [profiles, routes, bakes, rides, workouts, settings, resSamples] = await Promise.all([
       localStore.getProfiles(),
@@ -164,14 +173,8 @@ class HomeRoadsApp {
     }
 
     this.pendingCheckpoint = await localStore.loadActiveRideCheckpoint();
-    this.stravaOAuth = await fetchStravaOAuthStatus();
     const oauthReturn = consumeStravaOAuthReturn();
-    if (oauthReturn) {
-      clearStravaOAuthReturnFromUrl();
-      if (oauthReturn.kind === 'connected') {
-        this.stravaOAuth = await fetchStravaOAuthStatus();
-      }
-    }
+    if (oauthReturn) clearStravaOAuthReturnFromUrl();
 
     // Create shell + persistent 3D ride stage
     this.root.innerHTML = `
@@ -231,18 +234,36 @@ class HomeRoadsApp {
     }, 500);
 
     this.render();
-    if (oauthReturn?.kind === 'connected' && this.stravaOAuth.connected) {
-      const who = this.stravaOAuth.athleteName ? ` as ${this.stravaOAuth.athleteName}` : '';
-      this.toast(`Connected to Strava${who}. Access tokens refresh automatically.`);
-    } else if (oauthReturn?.kind === 'error') {
-      this.toast(stravaOAuthErrorMessage(oauthReturn.reason));
-    }
+    if (oauthReturn?.kind === 'error') this.toast(stravaOAuthErrorMessage(oauthReturn.reason));
+    this.stravaCheckSettled = this.trackStravaStatus(stravaStatus, oauthReturn);
 
     // Pre-bake the default route (real OSM + Esri Satellite + AWS Terrarium) in the
     // background, so the first visit shows the app instead of a blank page while
     // tiles download. A ride started meanwhile waits for this same bake.
     const defaultRoute = this.routes.find((r) => r.id === this.selectedRouteId);
     if (defaultRoute) this.bakeInBackground(defaultRoute, 'curated-offline');
+  }
+
+  private async trackStravaStatus(
+    request: Promise<StravaOAuthStatus>,
+    oauthReturn: StravaOAuthReturn | null
+  ): Promise<void> {
+    const applied = request.then((status) => {
+      this.stravaOAuth = status;
+      this.stravaCheck = 'known';
+      this.refreshStravaPanel();
+      if (oauthReturn?.kind !== 'connected' || !status.connected) return;
+      // A late answer must not pop up over a ride or rebuild an open modal.
+      const busy =
+        this.lastRideFinish || this.showCreditsModal || this.root.querySelector('#ride-stage')?.classList.contains('active');
+      if (busy) return;
+      const who = status.athleteName ? ` as ${status.athleteName}` : '';
+      this.toast(`Connected to Strava${who}. Access tokens refresh automatically.`);
+    });
+    if (!(await settlesWithin(applied, STRAVA_STATUS_WAIT_MS))) {
+      this.stravaCheck = 'slow';
+      this.refreshStravaPanel();
+    }
   }
 
   private get activeProfile(): Profile {
@@ -1530,13 +1551,17 @@ class HomeRoadsApp {
         this.render();
       });
 
-      shell.querySelector('#strava-disconnect-btn')?.addEventListener('click', async () => {
-        const ok = await disconnectStravaOAuth();
-        this.stravaOAuth = await fetchStravaOAuthStatus();
-        this.toast(ok ? 'Disconnected Strava on this browser.' : 'Could not disconnect Strava.');
-        this.render();
-      });
+      this.wireStravaDisconnect();
     }
+  }
+
+  private wireStravaDisconnect(): void {
+    this.root.querySelector('#strava-disconnect-btn')?.addEventListener('click', async () => {
+      const ok = await disconnectStravaOAuth();
+      this.stravaOAuth = await fetchStravaOAuthStatus();
+      this.toast(ok ? 'Disconnected Strava on this browser.' : 'Could not disconnect Strava.');
+      this.render();
+    });
   }
 
   private updateSignalHealthPanel(): void {
@@ -1642,6 +1667,7 @@ class HomeRoadsApp {
     try {
       this.toast('Uploading FIT to Strava…');
       const bytes = encodeRideToFit(ride);
+      await this.stravaCheckSettled;
 
       if (this.stravaOAuth.connected) {
         const result = await uploadFitViaStravaSession(bytes, meta);
@@ -1661,6 +1687,10 @@ class HomeRoadsApp {
       }
 
       if (!this.settings.stravaAccessToken) {
+        if (this.stravaCheck !== 'known') {
+          this.toast('Could not check your Strava connection. Try again in a moment, or download .FIT and upload manually.');
+          return;
+        }
         this.toast(
           this.stravaOAuth.configured
             ? 'Connect Strava in Profiles & Fun, or paste a personal access token (or download .FIT and upload manually).'
@@ -1684,9 +1714,35 @@ class HomeRoadsApp {
     }
   }
 
-  private renderStravaSyncHtml(): string {
-    const savedToken = Boolean(this.settings.stravaAccessToken);
-    const oauthBlock = this.stravaOAuth.configured
+  /** Updates only what shows the Strava status, so typing, focus and scroll on the Profiles tab survive. */
+  private refreshStravaPanel(): void {
+    const block = this.root.querySelector('#strava-oauth-block');
+    const label = this.root.querySelector('label[for="setting-strava-token"]');
+    if (!block || !label) return;
+    block.innerHTML = this.renderStravaOAuthHtml();
+    label.textContent = this.stravaTokenLabel();
+    this.wireStravaDisconnect();
+  }
+
+  private stravaTokenLabel(): string {
+    return this.stravaOAuth.configured
+      ? 'Optional fallback personal access token (IndexedDB, expires ~6 hours)'
+      : 'Personal Strava access token (stays in device IndexedDB)';
+  }
+
+  private renderStravaOAuthHtml(): string {
+    if (this.stravaCheck !== 'known') {
+      return `
+        <div class="callout" style="margin-top:8px;">
+          ${
+            this.stravaCheck === 'checking'
+              ? 'Checking your Strava connection…'
+              : 'Strava sign-in is not answering yet. This updates by itself if it does. Everything else works without it.'
+          }
+        </div>
+      `;
+    }
+    return this.stravaOAuth.configured
       ? this.stravaOAuth.connected
         ? `
           <div class="callout callout-sage" style="margin-top:8px;">
@@ -1710,15 +1766,14 @@ class HomeRoadsApp {
           Strava OAuth is not available on this host (GitHub Pages and other static deploys cannot keep a client secret). Paste a personal access token below. Those tokens expire about every 6 hours, so later uploads will ask you to paste a new one.
         </div>
       `;
+  }
 
+  private renderStravaSyncHtml(): string {
+    const savedToken = Boolean(this.settings.stravaAccessToken);
     return `
-      ${oauthBlock}
+      <div id="strava-oauth-block">${this.renderStravaOAuthHtml()}</div>
       <div class="field">
-        <label for="setting-strava-token">${
-          this.stravaOAuth.configured
-            ? 'Optional fallback personal access token (IndexedDB, expires ~6 hours)'
-            : 'Personal Strava access token (stays in device IndexedDB)'
-        }</label>
+        <label for="setting-strava-token">${this.stravaTokenLabel()}</label>
         <input id="setting-strava-token" type="password" class="input mono" placeholder="${
           savedToken ? 'Token saved on this device — paste a new one to replace it' : 'Paste personal Strava access token (optional)'
         }" value="" autocomplete="off" />

@@ -90,6 +90,25 @@ export async function fetchStravaOAuthStatus(
   }
 }
 
+/** How long the app shows "checking" (and an upload waits) before it carries on without a status. */
+export const STRAVA_STATUS_WAIT_MS = 10_000;
+
+/**
+ * True once `work` settles, false if it is still pending after `ms`.
+ * It never cancels `work`: the session endpoint may be renewing tokens, and
+ * aborting would throw away the Set-Cookie that carries the new refresh token.
+ */
+export function settlesWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    const done = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    work.then(done, done);
+  });
+}
+
 export async function disconnectStravaOAuth(
   fetchImpl: typeof fetch = fetch,
   baseUrl = import.meta.env.BASE_URL

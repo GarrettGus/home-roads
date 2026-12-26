@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import indexHtml from '../index.html?raw';
 import {
   accessTokenNeedsRefresh,
   grantedScopeIncludes,
@@ -9,6 +10,7 @@ import {
   consumeStravaOAuthReturn,
   fetchStravaOAuthStatus,
   manualTokenRejectedMessage,
+  settlesWithin,
   stravaOAuthErrorMessage,
   uploadFitViaStravaSession,
 } from '../src/engine/stravaAuth';
@@ -140,6 +142,50 @@ describe('Strava OAuth client helpers', () => {
     expect(result.ok).toBe(false);
     expect(result.unauthorized).toBe(true);
     expect(result.message).toContain('Connect Strava again');
+  });
+});
+
+describe('First screen does not wait on third parties', () => {
+  it('gives up waiting on a hung status request but still delivers a late answer', async () => {
+    vi.useFakeTimers();
+    try {
+      let answer!: (resp: Response) => void;
+      const signals: unknown[] = [];
+      const status = fetchStravaOAuthStatus(((_url: string, init?: RequestInit) => {
+        signals.push(init?.signal);
+        return new Promise<Response>((resolve) => (answer = resolve));
+      }) as typeof fetch, '/');
+      const settled = settlesWithin(status, 10_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await settled).toBe(false);
+      // Aborting could lose a rotated refresh-token cookie.
+      expect(signals).toEqual([undefined]);
+
+      answer(jsonResponse({ configured: true, connected: true, athleteName: 'Ada', expiresAt: 5 }));
+      expect(await status).toEqual({ configured: true, connected: true, athleteName: 'Ada', expiresAt: 5 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports work that settles in time, including failures, and leaves no timer behind', async () => {
+    vi.useFakeTimers();
+    try {
+      expect(await settlesWithin(Promise.resolve(1), 10_000)).toBe(true);
+      expect(await settlesWithin(Promise.reject(new Error('offline')), 10_000)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('loads no render-blocking stylesheet from another host', () => {
+    const external = (indexHtml.match(/<link\b[^>]*>/g) ?? []).filter(
+      (tag) => /rel="stylesheet"/.test(tag) && /href="https?:/.test(tag)
+    );
+    expect(external).toHaveLength(1);
+    expect(external[0]).toContain('media="print"');
+    expect(external[0]).toContain("this.media='all'");
   });
 });
 
