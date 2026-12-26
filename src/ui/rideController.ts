@@ -25,7 +25,7 @@ import { sampleRouteAtDistance } from '../engine/routeProcessor';
 import { interpolateGhostDistance } from '../engine/ghost';
 import { getHrZone, getPowerZone, suggestFtpFromTest } from '../engine/zones';
 import { LearnedResistanceMap } from '../engine/resistanceMap';
-import { ActiveRideCheckpoint, localStore } from '../storage/db';
+import { ActiveRideCheckpoint, CheckpointSession, localStore, newCheckpointSession } from '../storage/db';
 import {
   buildElevationSparklineSvg,
   distUnit,
@@ -94,6 +94,7 @@ export class RideController {
   private checkpointSaveQueued = false;
   private checkpointSaveFailed = false;
   private checkpointPersistEnabled = false;
+  private checkpointSession: CheckpointSession = newCheckpointSession();
   private checkpointWriteChain: Promise<void> = Promise.resolve();
 
   private onFinishCb: ((res: RideFinishResult) => void) | null = null;
@@ -218,6 +219,7 @@ export class RideController {
     this.sparkKey = '';
     this.checkpointSaveFailed = false;
     this.checkpointSaveQueued = false;
+    this.checkpointSession = newCheckpointSession();
     this.checkpointPersistEnabled = true;
 
     this.ble.setSimLthr(this.profile.lthrBpm);
@@ -514,7 +516,7 @@ export class RideController {
     } catch (err) {
       // Keep the reload checkpoint so the ride can still be resumed and saved.
       try {
-        await localStore.saveActiveRideCheckpoint(this.buildCheckpoint());
+        await localStore.saveActiveRideCheckpoint(this.buildCheckpoint(), this.checkpointSession);
       } catch (checkpointErr) {
         this.checkpointSaveFailed = true;
         this.reportCheckpointError(checkpointErr);
@@ -588,7 +590,8 @@ export class RideController {
     }
     this.checkpointSaveInFlight = true;
     const snapshot = this.buildCheckpoint();
-    const write = this.checkpointWriteChain.then(() => localStore.saveActiveRideCheckpoint(snapshot));
+    const session = this.checkpointSession;
+    const write = this.checkpointWriteChain.then(() => localStore.saveActiveRideCheckpoint(snapshot, session));
     this.checkpointWriteChain = write.then(
       () => undefined,
       () => undefined
