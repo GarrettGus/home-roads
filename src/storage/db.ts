@@ -3,6 +3,7 @@ import {
   Profile,
   ResistanceSample,
   Ride,
+  RideSummary,
   Route,
   WorldBake,
   Workout,
@@ -39,6 +40,35 @@ export const MAX_RESISTANCE_SAMPLES = 5000;
 export const ACTIVE_RIDE_CHECKPOINT_KEY = 'home-roads-active-ride-v1';
 const ACTIVE_RIDE_CHECKPOINT_META_KEY = 'activeRideCheckpoint';
 const CHECKPOINT_MAX_AGE_MS = 12 * 3600 * 1000;
+
+/**
+ * Ride summaries live in the meta store, one record per ride. They are a copy: the
+ * full ride in the rides store stays the source of truth. A new object store would
+ * need a higher DB_VERSION, which an older build of the app cannot open at all.
+ */
+const RIDE_SUMMARY_PREFIX = 'rideSummary:';
+/** Raise this when the summary's shape changes: records of another version are rebuilt. */
+const RIDE_SUMMARY_VERSION = 1;
+const RIDES_PER_BATCH = 10;
+
+interface RideSummaryRecord {
+  key: string;
+  version: number;
+  value: RideSummary;
+}
+
+export function summarizeRide(ride: Ride): RideSummary {
+  const { samples, ...totals } = ride;
+  return { ...totals, sampleCount: samples?.length ?? 0 };
+}
+
+function rideSummaryRecord(ride: Ride): RideSummaryRecord {
+  return { key: RIDE_SUMMARY_PREFIX + ride.id, version: RIDE_SUMMARY_VERSION, value: summarizeRide(ride) };
+}
+
+export function newestFirst(a: RideSummary, b: RideSummary): number {
+  return new Date(b.startTime).getTime() - new Date(a.startTime).getTime();
+}
 
 export interface ActiveRideCheckpoint {
   profileId: string;
@@ -230,15 +260,130 @@ class LocalStore {
   }
 
   // Rides
-  async getRides(): Promise<Ride[]> {
-    const rides = await this.getAll<Ride>(STORES.rides);
-    return rides.sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
+  /**
+   * Every ride without its samples, newest first. `missing` lists rides that have no
+   * usable summary yet (saved by an older version of the app): pass it to indexRides.
+   */
+  async getRideSummaries(): Promise<{ rides: RideSummary[]; missing: string[] }> {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORES.rides, STORES.meta], 'readonly');
+      const idsReq = tx.objectStore(STORES.rides).getAllKeys();
+      const recordsReq = tx
+        .objectStore(STORES.meta)
+        .getAll(IDBKeyRange.bound(RIDE_SUMMARY_PREFIX, `${RIDE_SUMMARY_PREFIX}\uffff`));
+      tx.oncomplete = () => {
+        const missing = new Set(idsReq.result as string[]);
+        const rides = (recordsReq.result as RideSummaryRecord[])
+          .filter((rec) => rec.version === RIDE_SUMMARY_VERSION && missing.delete(rec.value.id))
+          .map((rec) => rec.value)
+          .sort(newestFirst);
+        // Ride ids start with their time, so this is roughly newest first.
+        resolve({ rides, missing: [...missing].reverse() });
+      };
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  /**
+   * Builds missing summaries a few rides at a time, so an old device with years of
+   * rides stays usable. Each batch commits on its own: closing the app halfway only
+   * leaves the rest for next time. Never rejects, and never writes to the rides store.
+   */
+  async indexRides(ids: string[], onBatch: (rides: RideSummary[]) => void): Promise<void> {
+    let canWrite = true;
+    for (let i = 0; i < ids.length; i += RIDES_PER_BATCH) {
+      const batch = ids.slice(i, i + RIDES_PER_BATCH);
+      const done = new Map<string, RideSummary>();
+      try {
+        await this.indexBatch(batch, canWrite, done);
+      } catch (err) {
+        // Usually storage quota: show the rides this session, try to store them next time.
+        console.warn('Could not store ride summaries', err);
+        canWrite = false;
+        await this.indexBatch(batch.filter((id) => !done.has(id)), false, done).catch(() => {});
+      }
+      onBatch([...done.values()]);
+      await new Promise((resolve) => setTimeout(resolve));
+    }
+  }
+
+  private async indexBatch(ids: string[], write: boolean, done: Map<string, RideSummary>): Promise<void> {
+    if (ids.length === 0) return;
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORES.rides, STORES.meta], write ? 'readwrite' : 'readonly');
+      // One ride at a time: only one set of samples is ever in memory.
+      const next = (i: number) => {
+        if (i >= ids.length) return;
+        const req = tx.objectStore(STORES.rides).get(ids[i]);
+        req.onsuccess = () => {
+          const ride = req.result as Ride | undefined;
+          if (ride) {
+            const rec = rideSummaryRecord(ride);
+            done.set(ride.id, rec.value);
+            if (write) tx.objectStore(STORES.meta).put(rec);
+          }
+          next(i + 1);
+        };
+        req.onerror = (e) => {
+          // One unreadable ride must not hide the others.
+          e.preventDefault();
+          e.stopPropagation();
+          console.warn(`Could not read ride ${ids[i]}`, req.error);
+          next(i + 1);
+        };
+      };
+      next(0);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  /** The full recording. Only load it for the one ride that needs its samples. */
+  async getRide(id: string): Promise<Ride | undefined> {
+    const ride = await this.getByKey<Ride>(STORES.rides, id);
+    return ride && { ...ride, samples: ride.samples ?? [] };
+  }
+
+  /** Changes the ride and its summary together, or neither. */
+  private async writeRide(write: (rides: IDBObjectStore, meta: IDBObjectStore) => void): Promise<void> {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORES.rides, STORES.meta], 'readwrite');
+      write(tx.objectStore(STORES.rides), tx.objectStore(STORES.meta));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      // A full disk can abort at commit without an error event on any request.
+      tx.onabort = () => reject(tx.error);
+    });
   }
   saveRide(ride: Ride): Promise<void> {
-    return this.put(STORES.rides, ride);
+    return this.writeRide((rides, meta) => {
+      rides.put(ride);
+      meta.put(rideSummaryRecord(ride));
+    });
+  }
+  /** Edits the stored ride in place, so callers never need (or overwrite) its samples. */
+  markRideExported(id: string, exportedTo: Ride['exportedTo']): Promise<void> {
+    return this.writeRide((rides, meta) => {
+      const req = rides.get(id);
+      req.onsuccess = () => {
+        const stored = req.result as Ride | undefined;
+        if (!stored) return;
+        const ride = { ...stored, exportedTo: { ...stored.exportedTo, ...exportedTo } };
+        rides.put(ride);
+        meta.put(rideSummaryRecord(ride));
+      };
+    });
   }
   deleteRide(id: string): Promise<void> {
-    return this.del(STORES.rides, id);
+    return this.writeRide((rides, meta) => {
+      rides.delete(id);
+      meta.delete(RIDE_SUMMARY_PREFIX + id);
+    });
   }
 
   // Workouts

@@ -1,7 +1,7 @@
-import { GhostConfig, Profile, Ride, RideSample } from '../types';
+import { GhostConfig, Profile, RideSample, RideSummary } from '../types';
 
 /** Rides made by "Load sample week": 20 samples standing in for 30 minutes. */
-export function isDemoRide(ride: Ride): boolean {
+export function isDemoRide(ride: Pick<RideSummary, 'id'>): boolean {
   return ride.id.startsWith('demo-');
 }
 
@@ -54,13 +54,13 @@ export function interpolateGhostDistance(
  *   preferring someone other than the current rider.
  */
 export function pickGhostRide(
-  rides: Ride[],
+  rides: RideSummary[],
   profiles: Profile[],
   routeId: string,
   riderProfileId: string,
   source: GhostConfig['source']
-): Ride | null {
-  const onRoute = rides.filter((r) => r.routeId === routeId && !isDemoRide(r) && r.samples.length > 0);
+): RideSummary | null {
+  const onRoute = rides.filter((r) => r.routeId === routeId && !isDemoRide(r) && r.sampleCount > 0);
   if (source === 'dad-handicap') {
     const adultIds = new Set(profiles.filter((p) => !p.kidMode).map((p) => p.id));
     const adultRides = onRoute.filter((r) => adultIds.has(r.profileId));

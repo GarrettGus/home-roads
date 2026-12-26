@@ -1,4 +1,4 @@
-import { HRZoneBand, PowerZoneBand, Ride } from '../types';
+import { HRZoneBand, PowerZoneBand, RideTotals } from '../types';
 
 export const DEFAULT_POWER_ZONES: PowerZoneBand[] = [
   { zone: 1, name: 'Active Recovery', minPct: 0, maxPct: 55, color: '#64748b' },
@@ -163,7 +163,7 @@ export function startOfWeekMonday(date: Date): Date {
 }
 
 export function computeWeeklySummary(
-  rides: Ride[],
+  rides: RideTotals[],
   profileId: string,
   now = new Date()
 ): WeeklySummary {
@@ -185,7 +185,7 @@ export function computeWeeklySummary(
   const cur = inRange(thisWeekStart, nextWeekStart);
   const prev = inRange(lastWeekStart, thisWeekStart);
 
-  const aggregate = (list: Ride[]) => {
+  const aggregate = (list: RideTotals[]) => {
     const totalSec = list.reduce((s, r) => s + r.durationSec, 0);
     const totalDist = list.reduce((s, r) => s + r.distanceM, 0);
     const weightedPower = list.reduce((s, r) => s + r.avgPowerW * r.durationSec, 0);
