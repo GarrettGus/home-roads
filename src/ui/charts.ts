@@ -8,6 +8,10 @@ export interface LivePowerSparkPoint {
   targetW?: number | null;
 }
 
+function powerZoneBandsKey(bands: PowerZoneBand[]): string {
+  return bands.map((b) => `${b.zone}:${b.color}`).join('|');
+}
+
 /**
  * Renders the Peloton-style 7-segment Power Zone bar with active segment glow,
  * smooth power marker, and optional workout target zone marker.
@@ -21,13 +25,14 @@ export function buildPowerZoneBarHtml(
   const bands = customBands && customBands.length > 0 ? customBands : DEFAULT_POWER_ZONES;
   const pos = computePowerZoneBarPosition(powerW, ftpW, bands);
   const targetPos = targetW != null && targetW > 0 ? computePowerZoneBarPosition(targetW, ftpW, bands) : null;
+  const bandsKey = powerZoneBandsKey(bands);
 
   const segments = bands
     .map((b, idx) => {
       const isActive = idx === pos.segmentIndex;
       const isTarget = targetPos != null && idx === targetPos.segmentIndex;
       return `
-        <div class="pz-seg ${isActive ? 'active' : ''} ${isTarget ? 'target' : ''}" style="--pz-color:${b.color};">
+        <div class="pz-seg ${isActive ? 'active' : ''} ${isTarget ? 'target' : ''}" data-pz-idx="${idx}" style="--pz-color:${b.color};">
           <span class="pz-seg-lbl">Z${b.zone}</span>
         </div>
       `;
@@ -41,10 +46,10 @@ export function buildPowerZoneBarHtml(
       : '';
 
   return `
-    <div class="pz-bar-wrap">
+    <div class="pz-bar-wrap" data-pz-key="${escapeHtml(bandsKey)}">
       <div class="pz-bar-header">
         <span class="pz-active-tag" style="color:${pos.zone.color};">Z${pos.zone.zone} · ${pos.zone.name}</span>
-        <span class="mono muted" style="font-size:11px;">${Math.round(powerW)} W (${Math.round((powerW / Math.max(50, ftpW)) * 100)}% FTP)${targetPos ? ` · Target Z${targetPos.zone.zone}` : ''}</span>
+        <span class="mono muted pz-bar-meta" style="font-size:11px;">${Math.round(powerW)} W (${Math.round((powerW / Math.max(50, ftpW)) * 100)}% FTP)${targetPos ? ` · Target Z${targetPos.zone.zone}` : ''}</span>
       </div>
       <div class="pz-bar-track">
         ${segments}
@@ -53,6 +58,72 @@ export function buildPowerZoneBarHtml(
       </div>
     </div>
   `;
+}
+
+/**
+ * Updates an existing Power Zone bar element in place so CSS transitions on `.pz-pointer`
+ * and `.pz-seg.active` glide smoothly instead of resetting on every HUD tick.
+ * Rebuilds via `innerHTML` only on first render or if the zone band structure changed.
+ */
+export function updatePowerZoneBarElement(
+  container: Element,
+  powerW: number,
+  ftpW: number,
+  targetW: number | null = null,
+  customBands?: PowerZoneBand[]
+): void {
+  const bands = customBands && customBands.length > 0 ? customBands : DEFAULT_POWER_ZONES;
+  const bandsKey = powerZoneBandsKey(bands);
+  const wrap = container.querySelector('.pz-bar-wrap');
+
+  if (!wrap || wrap.getAttribute('data-pz-key') !== bandsKey) {
+    container.innerHTML = buildPowerZoneBarHtml(powerW, ftpW, targetW, customBands);
+    return;
+  }
+
+  const pos = computePowerZoneBarPosition(powerW, ftpW, bands);
+  const targetPos = targetW != null && targetW > 0 ? computePowerZoneBarPosition(targetW, ftpW, bands) : null;
+
+  const activeTag = wrap.querySelector('.pz-active-tag') as HTMLElement | null;
+  if (activeTag) {
+    activeTag.textContent = `Z${pos.zone.zone} · ${pos.zone.name}`;
+    activeTag.style.color = pos.zone.color;
+  }
+
+  const metaEl = wrap.querySelector('.pz-bar-meta');
+  if (metaEl) {
+    metaEl.textContent = `${Math.round(powerW)} W (${Math.round((powerW / Math.max(50, ftpW)) * 100)}% FTP)${targetPos ? ` · Target Z${targetPos.zone.zone}` : ''}`;
+  }
+
+  const segEls = wrap.querySelectorAll('.pz-seg');
+  segEls.forEach((seg, idx) => {
+    seg.classList.toggle('active', idx === pos.segmentIndex);
+    seg.classList.toggle('target', targetPos != null && idx === targetPos.segmentIndex);
+  });
+
+  const track = wrap.querySelector('.pz-bar-track');
+  const pointer = wrap.querySelector('.pz-pointer') as HTMLElement | null;
+  if (pointer) {
+    pointer.style.left = `${(pos.barFraction * 100).toFixed(1)}%`;
+  }
+
+  const existingPin = wrap.querySelector('.pz-target-pin') as HTMLElement | null;
+  if (targetPos != null) {
+    const leftStr = `${(targetPos.barFraction * 100).toFixed(1)}%`;
+    const titleStr = `Workout target ${Math.round(targetW!)} W`;
+    if (existingPin) {
+      existingPin.style.left = leftStr;
+      existingPin.title = titleStr;
+    } else if (track && typeof document !== 'undefined') {
+      const pin = document.createElement('div');
+      pin.className = 'pz-target-pin';
+      pin.style.left = leftStr;
+      pin.title = titleStr;
+      track.insertBefore(pin, pointer);
+    }
+  } else if (existingPin) {
+    existingPin.remove();
+  }
 }
 
 /**

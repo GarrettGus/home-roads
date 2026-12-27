@@ -209,8 +209,6 @@ export interface Ride {
     fit?: string;
     strava?: string;
     intervalsIcu?: string;
-    garminManual?: boolean;
-    appleHealth?: string;
   };
   hrZoneSeconds: Record<string, number>;
   powerZoneSeconds: Record<number, number>;
@@ -218,6 +216,10 @@ export interface Ride {
   totalOutputKj?: number;
   /** Best rolling output in kJ for standard durations in minutes (10, 15, 20, 30, 45, 60). */
   bestDurationKj?: Record<number, number>;
+  /** True when Loop Route was enabled during this ride. */
+  loopRoute?: boolean;
+  /** Elapsed active seconds at completion of Lap 1 (single-lap split for looped rides). */
+  firstLapDurationSec?: number;
 }
 
 /** Everything about a ride except its 1 Hz recording. */

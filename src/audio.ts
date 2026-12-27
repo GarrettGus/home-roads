@@ -31,6 +31,8 @@ export interface AudioTickState {
   targetRemainingSec: number | null;
   /** True when the workout or timed free ride has just reached 0 remaining. */
   targetFinished: boolean;
+  /** True for structured workouts, false for timed Free Rides. */
+  isStructuredWorkout?: boolean;
 }
 
 type WebAudioContextCtor = new () => AudioContext;
@@ -237,6 +239,7 @@ export class AudioCueTracker {
   private lastStepEnteredElapsed = 0;
   private lastCountdownKey: string | null = null;
   private completionAnnounced = false;
+  private hadStructuredStep = false;
   private outOfZoneSinceSec: number | null = null;
   private lastNudgeElapsedSec = -999;
 
@@ -250,6 +253,7 @@ export class AudioCueTracker {
     this.lastStepEnteredElapsed = 0;
     this.lastCountdownKey = null;
     this.completionAnnounced = false;
+    this.hadStructuredStep = false;
     this.outOfZoneSinceSec = null;
     this.lastNudgeElapsedSec = -999;
   }
@@ -265,10 +269,11 @@ export class AudioCueTracker {
     if (state.targetFinished && !this.completionAnnounced) {
       this.completionAnnounced = true;
       this.lastStepIndex = -1;
+      const isWorkout = state.isStructuredWorkout ?? this.hadStructuredStep;
       if (!settings.muted) {
         sink.playTransitionChime('complete');
         if (settings.voiceEnabled) {
-          sink.announce('Workout complete. Great ride.');
+          sink.announce(isWorkout ? 'Workout complete. Great ride.' : 'Ride complete. Great ride.');
         }
       }
       return;
@@ -276,6 +281,7 @@ export class AudioCueTracker {
 
     // 2. Structured workout step transition & announcement
     if (state.step) {
+      this.hadStructuredStep = true;
       if (state.stepIndex !== this.lastStepIndex) {
         const isFirst = this.lastStepIndex === -1;
         let dir: TransitionDirection = 'steady';

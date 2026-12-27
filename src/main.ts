@@ -16,8 +16,16 @@ import {
   WorkoutCategory,
   WorkoutStep,
 } from './types';
-import { ActiveRideCheckpoint, DEFAULT_SETTINGS, localStore, newestFirst } from './storage/db';
+import {
+  ActiveRideCheckpoint,
+  DEFAULT_SETTINGS,
+  FAVORITE_ROUTES_STORAGE_KEY,
+  localStore,
+  newestFirst,
+  syncFavoriteRoutesLocalStorage,
+} from './storage/db';
 import { BluetoothManager } from './ble/bluetooth';
+import { getQzMixedContentWarning } from './ble/qzAdapter';
 import { LearnedResistanceMap } from './engine/resistanceMap';
 import {
   BAKE_VERSION,
@@ -63,6 +71,7 @@ import {
   parseGpxToRoute,
 } from './engine/fitCodec';
 import {
+  STRAVA_BROWSER_CORS_NOTE,
   uploadFitToIntervalsIcu,
   uploadFitToStrava,
   uploadFitToStravaWithAutoRefresh,
@@ -290,7 +299,6 @@ class HomeRoadsApp {
         const priorRides = this.rides.slice();
         const newPrs = detectNewRidePrs(res.ride, priorRides, this.routes);
         await this.reloadRides();
-        void this.persistProfilePrs(res.ride.profileId);
         this.pendingCheckpoint = null;
         this.lastRideFinish = { ...res, newPrs };
         this.render();
@@ -551,29 +559,22 @@ class HomeRoadsApp {
     return shouldDefaultLoopRoute(this.selectedRoute, wk, this.activeProfile);
   }
 
-  private async persistProfilePrs(profileId: string): Promise<void> {
-    try {
-      const prs = computeProfilePrs(this.rides, this.routes, profileId);
-      await localStore.saveProfilePrCache(profileId, prs);
-    } catch (err) {
-      console.warn('Could not persist PR summary cache', err);
-    }
-  }
-
   private static readonly BUILTIN_WORKOUT_IDS = new Set(DEFAULT_WORKOUTS.map((w) => w.id));
 
   private getFavoriteRouteSet(): Set<string> {
     const ids = new Set<string>(this.settings.favoriteRouteIds || []);
-    try {
-      const raw = localStorage.getItem('home-roads-favorite-routes-v1');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          for (const id of parsed) if (typeof id === 'string') ids.add(id);
+    if (ids.size === 0) {
+      try {
+        const raw = localStorage.getItem(FAVORITE_ROUTES_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            for (const id of parsed) if (typeof id === 'string') ids.add(id);
+          }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
     return ids;
   }
@@ -584,11 +585,7 @@ class HomeRoadsApp {
     else favs.add(routeId);
     const list = [...favs];
     this.settings.favoriteRouteIds = list;
-    try {
-      localStorage.setItem('home-roads-favorite-routes-v1', JSON.stringify(list));
-    } catch {
-      // ignore
-    }
+    syncFavoriteRoutesLocalStorage(list);
     await localStore.saveSettings(this.settings);
     this.render();
   }
@@ -616,18 +613,24 @@ class HomeRoadsApp {
       : this.selectedWorkout;
     const activeWorkout = profile.kidMode ? this.workouts[0] : workout;
     const loopRoute =
-      this.loopRouteOverride !== null
+      resume?.loopRoute !== undefined
+        ? resume.loopRoute
+        : this.loopRouteOverride !== null
         ? this.loopRouteOverride
         : shouldDefaultLoopRoute(route, activeWorkout, profile);
     const targetDurationSec =
-      activeWorkout.steps.length === 0 && this.freeRideTargetMin > 0
+      resume?.targetDurationSec !== undefined
+        ? resume.targetDurationSec
+        : activeWorkout.steps.length === 0 && this.freeRideTargetMin > 0
         ? this.freeRideTargetMin * 60
         : null;
 
-    // Auto-start desk simulator if no BLE bridge is connected yet so user can pedal immediately!
-    if (!this.telemetry.bridgeConnected) {
+    // Auto-start desk simulator only when no real BLE bridge or QZ connection is active or in progress.
+    if (this.ble.shouldAutoStartSimulator()) {
       this.ble.startSimulator(profile.kidMode ? 35 : 55, profile.kidMode ? 76 : 84);
       this.toast('Started built-in Peloton Bridge Simulator (pair real BLE bridge anytime in Pre-Ride).');
+    } else if (!this.telemetry.bridgeConnected && this.ble.hasActiveOrPendingRealBridge()) {
+      this.toast('Keeping your sensor connection active while it connects…');
     }
 
     // Pick ghost source ride if enabled (null: steady pacer)
@@ -948,18 +951,20 @@ class HomeRoadsApp {
               <input type="text" id="drawer-search-input" class="input" placeholder="Search city, park, or address (Nominatim)…" value="${escapeHtml(this.mapSearchQuery)}" style="flex:1;min-width:170px;" />
               <button class="btn btn-sm" id="drawer-search-btn" ${this.mapSearchBusy ? 'disabled' : ''}>${this.mapSearchBusy ? 'Searching…' : 'Search'}</button>
             </div>
-            ${
-              this.mapSearchResults.length > 0
-                ? `<div class="map-search-results" id="drawer-search-results">
-                    ${this.mapSearchResults
-                      .map(
-                        (res, idx) =>
-                          `<button class="map-search-result-btn" data-map-search-idx="${idx}">${escapeHtml(res.displayName)}</button>`
-                      )
-                      .join('')}
-                  </div>`
-                : ''
-            }
+            <div id="drawer-search-results-slot">
+              ${
+                this.mapSearchResults.length > 0
+                  ? `<div class="map-search-results" id="drawer-search-results">
+                      ${this.mapSearchResults
+                        .map(
+                          (res, idx) =>
+                            `<button class="map-search-result-btn" data-map-search-idx="${idx}">${escapeHtml(res.displayName)}</button>`
+                        )
+                        .join('')}
+                    </div>`
+                  : ''
+              }
+            </div>
             <div class="btn-row" style="margin-bottom:8px;">
               <select id="drawer-region-select" class="select" style="max-width:220px;">
                 ${MAP_REGIONS.map((r, i) => `<option value="${i}">${escapeHtml(r.name)}</option>`).join('')}
@@ -1098,7 +1103,11 @@ class HomeRoadsApp {
               <input id="qz-ws-url-input" class="input mono" style="flex:1;min-width:210px;" placeholder="ws://192.168.1.50:7681 or wss://..." value="${escapeHtml(this.settings.qzWebSocketUrl || this.ble.qzUrl || '')}" />
               <button class="btn ${qzActive ? 'btn-danger' : 'btn-primary'} btn-sm" id="qz-ws-toggle-btn">${qzActive ? 'Disconnect QZ' : 'Connect WebSocket'}</button>
             </div>
-            ${this.ble.qzError ? `<div class="muted" style="color:#fca5a5;font-size:12px;margin-top:6px;">${escapeHtml(this.ble.qzError)}</div>` : ''}
+            ${(() => {
+              const mcWarn = getQzMixedContentWarning(this.settings.qzWebSocketUrl || this.ble.qzUrl || '');
+              return `<div id="qz-mixed-content-warn" class="callout callout-danger" style="margin-top:8px;font-size:12px;display:${mcWarn ? 'block' : 'none'};">${mcWarn ? escapeHtml(mcWarn) : ''}</div>`;
+            })()}
+            <div id="qz-ws-error" class="muted" style="color:#fca5a5;font-size:12px;margin-top:6px;display:${this.ble.qzError ? 'block' : 'none'};">${this.ble.qzError ? escapeHtml(this.ble.qzError) : ''}</div>
           </div>
 
           ${
@@ -1684,7 +1693,7 @@ class HomeRoadsApp {
             </div>
             <div class="builder-mini-group" title="Target power (${this.builderTargetMode === 'watts' ? 'Watts' : '% FTP'}) · Z${zone.zone}">
               <input class="input mono" type="number" min="${this.builderTargetMode === 'watts' ? 30 : 25}" max="${this.builderTargetMode === 'watts' ? 1200 : 250}" style="width:64px;" data-step-field="target" data-step-idx="${idx}" value="${this.builderTargetMode === 'watts' ? wattsVal : pctVal}" aria-label="Step ${idx + 1} target" />
-              <span class="mono" style="color:${zone.color};font-weight:700;">${this.builderTargetMode === 'watts' ? `W (Z${zone.zone})` : `% (${wattsVal}W)`}</span>
+              <span class="mono" data-step-zone-hint style="color:${zone.color};font-weight:700;">${this.builderTargetMode === 'watts' ? `W (Z${zone.zone})` : `% (${wattsVal}W)`}</span>
             </div>
             <div class="builder-mini-group" title="Optional target cadence (RPM)">
               <input class="input mono" type="number" min="40" max="140" placeholder="rpm" style="width:60px;" data-step-field="cadence" data-step-idx="${idx}" value="${st.cadenceTarget ?? ''}" aria-label="Step ${idx + 1} cadence" />
@@ -1750,7 +1759,7 @@ class HomeRoadsApp {
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
             <div>
               <h2 style="margin:0;">${this.builderWorkoutId ? 'Edit Custom Workout' : 'Visual Workout Step Builder'}</h2>
-              <div class="muted" style="font-size:12px;">Total: <strong class="mono">${formatDuration(builderTotalSec)}</strong> · ${this.builderSteps.length} steps · FTP ${p.ftpW} W</div>
+              <div class="muted" id="builder-total-summary" style="font-size:12px;">Total: <strong class="mono">${formatDuration(builderTotalSec)}</strong> · ${this.builderSteps.length} steps · FTP ${p.ftpW} W</div>
             </div>
             <div class="btn-row">
               <button class="btn btn-sm ${this.builderTargetMode === 'pct' ? 'btn-primary' : ''}" id="builder-mode-pct">% FTP</button>
@@ -1958,9 +1967,14 @@ class HomeRoadsApp {
 
           <div class="card-subtle" style="margin-top:16px;">
             <h3>Full JSON Backup &amp; Restore (IndexedDB)</h3>
-            <p class="muted" style="margin:4px 0 10px;font-size:12px;">
+            <p class="muted" style="margin:4px 0 8px;font-size:12px;">
               Export all ${this.profiles.length} profiles, ${this.routes.length} routes, ${this.rides.length} rides, ${this.workouts.length} workouts, and ${this.resistanceMap.totalSamples} resistance samples so clearing browser storage never wipes your history.
+              <strong>API tokens &amp; keys are stripped by default</strong> so backups are safe to store or share.
             </p>
+            <label style="display:flex;align-items:center;gap:8px;font-size:12px;margin-bottom:10px;cursor:pointer;">
+              <input type="checkbox" id="backup-include-creds" />
+              Include API credentials (Strava / Intervals.icu tokens &amp; keys — keep exported file private)
+            </label>
             <div class="btn-row" style="margin-bottom:8px;">
               <button class="btn btn-sm btn-primary" id="export-backup-btn">Export Full Backup (.json)</button>
               <select id="backup-restore-mode" class="select" style="width:auto;padding:5px 9px;font-size:12px;">
@@ -1990,11 +2004,11 @@ class HomeRoadsApp {
 
           <div class="card-subtle" style="margin:12px 0;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
-              <h3 style="margin:0;">Strava Local Auto-Refresh (6h Token Exchange)</h3>
+              <h3 style="margin:0;">Strava Local Auto-Refresh (Advanced / Non-CORS Only)</h3>
               <span class="badge ${hasLocalStrava ? 'badge-sage' : ''}">${hasLocalStrava ? 'Configured' : 'Optional'}</span>
             </div>
-            <p class="muted" style="margin:0 0 8px;font-size:12px;">
-              Store your Strava API Client ID, Client Secret, and Refresh Token locally in IndexedDB to auto-refresh expired 6-hour access tokens directly from the browser (works even on static hosts).
+            <p class="muted" id="strava-local-oauth-note" style="margin:0 0 8px;font-size:12px;">
+              ${this.stravaLocalOAuthNoteHtml()}
             </p>
             <div class="grid-2" style="gap:8px;">
               <div class="field" style="margin-bottom:6px;">
@@ -2247,13 +2261,46 @@ class HomeRoadsApp {
           shell.querySelector('#drawer-undo-btn')?.addEventListener('click', () => this.mapDrawer?.undo());
           shell.querySelector('#drawer-clear-btn')?.addEventListener('click', () => this.mapDrawer?.clear());
 
+          const renderMapSearchResults = () => {
+            const slot = shell.querySelector('#drawer-search-results-slot');
+            if (!slot) return;
+            if (this.mapSearchResults.length === 0) {
+              slot.innerHTML = '';
+              return;
+            }
+            slot.innerHTML = `
+              <div class="map-search-results" id="drawer-search-results">
+                ${this.mapSearchResults
+                  .map(
+                    (res, idx) =>
+                      `<button class="map-search-result-btn" data-map-search-idx="${idx}">${escapeHtml(res.displayName)}</button>`
+                  )
+                  .join('')}
+              </div>
+            `;
+            slot.querySelectorAll('[data-map-search-idx]').forEach((btn) => {
+              btn.addEventListener('click', () => {
+                const idx = Number((btn as HTMLElement).dataset.mapSearchIdx);
+                const hit = this.mapSearchResults[idx];
+                if (!hit) return;
+                this.mapDrawer?.setCenter(hit.lat, hit.lon, 14, hit.displayName.split(',').slice(0, 2).join(', '));
+                this.mapSearchResults = [];
+                slot.innerHTML = '';
+              });
+            });
+          };
+
           const runLocationSearch = async () => {
             const input = shell.querySelector('#drawer-search-input') as HTMLInputElement | null;
+            const searchBtn = shell.querySelector('#drawer-search-btn') as HTMLButtonElement | null;
             const q = input?.value.trim() || '';
             if (!q) return;
             this.mapSearchQuery = q;
             this.mapSearchBusy = true;
-            this.render();
+            if (searchBtn) {
+              searchBtn.disabled = true;
+              searchBtn.textContent = 'Searching…';
+            }
             try {
               this.mapSearchResults = await searchNominatimLocation(q);
               if (this.mapSearchResults.length === 0) {
@@ -2263,7 +2310,11 @@ class HomeRoadsApp {
               this.toast(`Location search unavailable offline: ${(err as Error).message}`);
             } finally {
               this.mapSearchBusy = false;
-              this.render();
+              if (searchBtn) {
+                searchBtn.disabled = false;
+                searchBtn.textContent = 'Search';
+              }
+              renderMapSearchResults();
             }
           };
           shell.querySelector('#drawer-search-btn')?.addEventListener('click', () => void runLocationSearch());
@@ -2273,17 +2324,7 @@ class HomeRoadsApp {
               void runLocationSearch();
             }
           });
-          shell.querySelectorAll('[data-map-search-idx]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-              const idx = Number((btn as HTMLElement).dataset.mapSearchIdx);
-              const hit = this.mapSearchResults[idx];
-              if (!hit) return;
-              this.mapDrawer?.setCenter(hit.lat, hit.lon, 14, hit.displayName.split(',').slice(0, 2).join(', '));
-              this.mapSearchResults = [];
-              const resultsEl = shell.querySelector('#drawer-search-results');
-              if (resultsEl) resultsEl.remove();
-            });
-          });
+          renderMapSearchResults();
 
           shell.querySelector('#drawer-save-btn')?.addEventListener('click', async () => {
             const saveBtn = shell.querySelector('#drawer-save-btn') as HTMLButtonElement | null;
@@ -2349,6 +2390,18 @@ class HomeRoadsApp {
         this.render();
       });
 
+      const updateQzMixedContentWarn = (url: string) => {
+        const warnEl = shell.querySelector('#qz-mixed-content-warn') as HTMLElement | null;
+        if (!warnEl) return;
+        const msg = getQzMixedContentWarning(url);
+        warnEl.textContent = msg || '';
+        warnEl.style.display = msg ? 'block' : 'none';
+      };
+
+      shell.querySelector('#qz-ws-url-input')?.addEventListener('input', (e) => {
+        updateQzMixedContentWarn((e.target as HTMLInputElement).value);
+      });
+
       shell.querySelector('#qz-ws-toggle-btn')?.addEventListener('click', async () => {
         const qzState = this.ble.qzState;
         const active = qzState === 'connected' || qzState === 'connecting' || qzState === 'reconnecting';
@@ -2360,11 +2413,17 @@ class HomeRoadsApp {
         }
         const urlEl = shell.querySelector('#qz-ws-url-input') as HTMLInputElement | null;
         const rawUrl = urlEl?.value.trim() || '';
+        const mixedWarn = getQzMixedContentWarning(rawUrl);
+        updateQzMixedContentWarn(rawUrl);
         try {
           const normalized = this.ble.connectQzWebSocket(rawUrl);
           this.settings.qzWebSocketUrl = normalized;
           await localStore.saveSettings(this.settings);
-          this.toast(`Connecting to QZ WebSocket: ${normalized}`);
+          this.toast(
+            mixedWarn
+              ? 'Blocked by HTTPS Mixed Content — use local HTTP or a wss:// proxy for QZ.'
+              : `Connecting to QZ WebSocket: ${normalized}`
+          );
           this.render();
         } catch (err) {
           this.toast((err as Error).message);
@@ -2667,6 +2726,27 @@ class HomeRoadsApp {
             this.activeProfile.powerZones
           );
         }
+        const summary = shell.querySelector('#builder-total-summary');
+        if (summary) {
+          const totalSec = this.builderSteps.reduce((s, st) => s + Math.max(0, st.durationSec), 0);
+          summary.innerHTML = `Total: <strong class="mono">${formatDuration(totalSec)}</strong> · ${this.builderSteps.length} steps · FTP ${this.activeProfile.ftpW} W`;
+        }
+        const jsonEl = shell.querySelector('#custom-wk-json') as HTMLTextAreaElement | null;
+        if (jsonEl && document.activeElement !== jsonEl) {
+          jsonEl.value = JSON.stringify(this.builderSteps, null, 2);
+        }
+      };
+
+      const syncBuilderStepRow = (row: HTMLElement, step: WorkoutStep) => {
+        const zone = getPowerZone(step.targetFtpPct * this.activeProfile.ftpW, this.activeProfile.ftpW, this.activeProfile.powerZones);
+        row.style.borderLeftColor = zone.color;
+        const hint = row.querySelector('[data-step-zone-hint]') as HTMLElement | null;
+        if (hint) {
+          const wattsVal = Math.round(step.targetFtpPct * this.activeProfile.ftpW);
+          hint.style.color = zone.color;
+          hint.textContent =
+            this.builderTargetMode === 'watts' ? `W (Z${zone.zone})` : `% (${wattsVal}W)`;
+        }
       };
 
       shell.querySelector('#builder-wk-name')?.addEventListener('input', (e) => {
@@ -2694,41 +2774,53 @@ class HomeRoadsApp {
         this.render();
       });
 
-      shell.querySelectorAll('[data-step-field]').forEach((input) => {
-        input.addEventListener('change', (e) => {
-          const el = e.target as HTMLInputElement;
-          const idx = Number(el.dataset.stepIdx);
-          const field = el.dataset.stepField;
-          const step = this.builderSteps[idx];
-          if (!step) return;
+      const applyStepFieldUpdate = (el: HTMLInputElement, normalize: boolean) => {
+        const idx = Number(el.dataset.stepIdx);
+        const field = el.dataset.stepField;
+        const step = this.builderSteps[idx];
+        if (!step) return;
+        const row = el.closest('[data-step-row]') as HTMLElement | null;
 
-          if (field === 'label') {
-            step.label = el.value.trim() || `Step ${idx + 1}`;
-          } else if (field === 'min' || field === 'sec') {
-            const row = el.closest('[data-step-row]')!;
-            const mVal = Math.max(0, Number((row.querySelector('[data-step-field="min"]') as HTMLInputElement).value) || 0);
-            const sVal = Math.max(0, Math.min(59, Number((row.querySelector('[data-step-field="sec"]') as HTMLInputElement).value) || 0));
+        if (field === 'label') {
+          const trimmed = el.value.trim();
+          step.label = trimmed || `Step ${idx + 1}`;
+          if (normalize && !trimmed) el.value = step.label;
+        } else if (field === 'min' || field === 'sec') {
+          if (row) {
+            const minInput = row.querySelector('[data-step-field="min"]') as HTMLInputElement;
+            const secInput = row.querySelector('[data-step-field="sec"]') as HTMLInputElement;
+            const mVal = Math.max(0, Number(minInput.value) || 0);
+            const sVal = Math.max(0, Math.min(59, Number(secInput.value) || 0));
             step.durationSec = Math.max(10, Math.round(mVal * 60 + sVal));
-          } else if (field === 'target') {
-            const num = Number(el.value);
-            if (Number.isFinite(num) && num > 0) {
-              if (this.builderTargetMode === 'watts') {
-                step.targetFtpPct = Math.max(0.25, Math.min(2.5, Number((num / Math.max(50, this.activeProfile.ftpW)).toFixed(3))));
-              } else {
-                step.targetFtpPct = Math.max(0.25, Math.min(2.5, Number((num / 100).toFixed(3))));
-              }
-            }
-          } else if (field === 'cadence') {
-            const raw = el.value.trim();
-            if (!raw) delete step.cadenceTarget;
-            else {
-              const cad = Math.round(Number(raw));
-              if (Number.isFinite(cad) && cad >= 40 && cad <= 160) step.cadenceTarget = cad;
+            if (normalize) {
+              minInput.value = String(Math.floor(step.durationSec / 60));
+              secInput.value = String(step.durationSec % 60);
             }
           }
-          refreshBuilderPreview();
-          this.render();
-        });
+        } else if (field === 'target') {
+          const num = Number(el.value);
+          if (Number.isFinite(num) && num > 0) {
+            if (this.builderTargetMode === 'watts') {
+              step.targetFtpPct = Math.max(0.25, Math.min(2.5, Number((num / Math.max(50, this.activeProfile.ftpW)).toFixed(3))));
+            } else {
+              step.targetFtpPct = Math.max(0.25, Math.min(2.5, Number((num / 100).toFixed(3))));
+            }
+          }
+        } else if (field === 'cadence') {
+          const raw = el.value.trim();
+          if (!raw) delete step.cadenceTarget;
+          else {
+            const cad = Math.round(Number(raw));
+            if (Number.isFinite(cad) && cad >= 40 && cad <= 160) step.cadenceTarget = cad;
+          }
+        }
+        if (row) syncBuilderStepRow(row, step);
+        refreshBuilderPreview();
+      };
+
+      shell.querySelectorAll('[data-step-field]').forEach((input) => {
+        input.addEventListener('input', (e) => applyStepFieldUpdate(e.target as HTMLInputElement, false));
+        input.addEventListener('change', (e) => applyStepFieldUpdate(e.target as HTMLInputElement, true));
       });
 
       shell.querySelectorAll('[data-step-up]').forEach((btn) => {
@@ -2892,7 +2984,10 @@ class HomeRoadsApp {
 
       shell.querySelector('#export-backup-btn')?.addEventListener('click', async () => {
         try {
-          const backup = await localStore.exportBackup();
+          const includeCredentials = Boolean(
+            (shell.querySelector('#backup-include-creds') as HTMLInputElement | null)?.checked
+          );
+          const backup = await localStore.exportBackup({ includeCredentials });
           const day = new Date().toISOString().slice(0, 10);
           triggerTextDownload(
             JSON.stringify(backup, null, 2),
@@ -2900,7 +2995,7 @@ class HomeRoadsApp {
             'application/json'
           );
           this.toast(
-            `Exported backup (${backup.rides.length} rides, ${backup.routes.length} routes, ${backup.workouts.length} workouts).`
+            `Exported backup (${backup.rides.length} rides, ${backup.routes.length} routes, ${backup.workouts.length} workouts${includeCredentials ? ', API credentials included' : ', API credentials stripped'}).`
           );
         } catch (err) {
           this.toast(`Backup export failed: ${(err as Error).message}`);
@@ -3094,6 +3189,20 @@ class HomeRoadsApp {
       }`;
       qzBadge.textContent = `QZ: ${s}`;
     }
+    const qzErrorEl = document.querySelector('#qz-ws-error') as HTMLElement | null;
+    if (qzErrorEl) {
+      const errMsg = this.ble.qzError;
+      qzErrorEl.textContent = errMsg || '';
+      qzErrorEl.style.display = errMsg ? 'block' : 'none';
+    }
+    const qzToggleBtn = document.querySelector('#qz-ws-toggle-btn') as HTMLButtonElement | null;
+    if (qzToggleBtn) {
+      const s = this.ble.qzState;
+      const active = s === 'connected' || s === 'connecting' || s === 'reconnecting';
+      qzToggleBtn.textContent = active ? 'Disconnect QZ' : 'Connect WebSocket';
+      qzToggleBtn.classList.toggle('btn-danger', active);
+      qzToggleBtn.classList.toggle('btn-primary', !active);
+    }
 
     const setSignal = (valId: string, ageId: string, valText: string, lastAt: number | null) => {
       const vEl = document.querySelector(`#${valId}`);
@@ -3261,8 +3370,8 @@ class HomeRoadsApp {
         }
         this.toast(
           this.stravaOAuth.configured
-            ? 'Connect Strava in Profiles & Fun, configure Local Auto-Refresh, or paste a personal access token.'
-            : 'Configure Strava Local Auto-Refresh or paste a personal Strava access token in Profiles & Fun → Sync Settings.'
+            ? 'Connect with Strava in Profiles & Fun (uses server-side OAuth), or paste a personal access token.'
+            : 'Paste a personal Strava access token in Profiles & Fun → Sync Settings, or download .FIT to upload manually on Strava.'
         );
         return;
       }
@@ -3312,10 +3421,17 @@ class HomeRoadsApp {
   private refreshStravaPanel(): void {
     const block = this.root.querySelector('#strava-oauth-block');
     const label = this.root.querySelector('label[for="setting-strava-token"]');
-    if (!block || !label) return;
-    block.innerHTML = this.renderStravaOAuthHtml();
-    label.textContent = this.stravaTokenLabel();
+    const localNote = this.root.querySelector('#strava-local-oauth-note');
+    if (block) block.innerHTML = this.renderStravaOAuthHtml();
+    if (label) label.textContent = this.stravaTokenLabel();
+    if (localNote) localNote.innerHTML = this.stravaLocalOAuthNoteHtml();
     this.wireStravaDisconnect();
+  }
+
+  private stravaLocalOAuthNoteHtml(): string {
+    return this.stravaOAuth.configured
+      ? 'Server-side <strong>Connect with Strava</strong> above is recommended — it refreshes 6-hour tokens automatically via HttpOnly cookies without storing your client secret in browser storage.'
+      : escapeHtml(STRAVA_BROWSER_CORS_NOTE);
   }
 
   private stravaTokenLabel(): string {
@@ -3459,7 +3575,6 @@ class HomeRoadsApp {
       await localStore.deleteRide(ride.id);
       this.rides = this.rides.filter((r) => r.id !== ride.id);
       this.detailRide = null;
-      void this.persistProfilePrs(ride.profileId);
       this.toast(`Deleted ride "${ride.routeName}".`);
       this.render();
     } catch (err) {

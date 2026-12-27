@@ -697,6 +697,7 @@ a:hover {
   cursor: crosshair;
   display: block;
   background: #14212b;
+  touch-action: none;
 }
 
 /* Badges & Streak */
