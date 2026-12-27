@@ -249,6 +249,29 @@ export interface Ride {
   normalizedPowerW?: number;
   /** Persisted Training Stress Score (TSS) for fast multi-week trend charts. */
   tss?: number;
+  /** Optional Power Zone training program slot associated with this ride. */
+  programContext?: ProgramRideContext;
+}
+
+export interface ProgramRideContext {
+  programId: string;
+  slotId: string;
+}
+
+export interface ProgramSlotCompletion {
+  completedAt: string; // ISO timestamp
+  rideId?: string;
+  outputKj?: number;
+  adherencePct?: number;
+}
+
+export interface ProgramEnrollment {
+  programId: string;
+  enrolledAt: string; // ISO timestamp
+  startingFtp: number;
+  endingFtp?: number;
+  completedSlots: Record<string, ProgramSlotCompletion>;
+  active: boolean;
 }
 
 /** Everything about a ride except its 1 Hz recording. */

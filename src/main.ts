@@ -6,6 +6,8 @@ import {
   CdAPreset,
   GhostConfig,
   Profile,
+  ProgramEnrollment,
+  ProgramRideContext,
   Ride,
   RideSummary,
   Route,
@@ -47,6 +49,22 @@ import {
   WORKOUT_CATEGORY_LABELS,
   WorkoutDurationFilter,
 } from './engine/workoutSteps';
+import {
+  applyProgramFtpUpdate,
+  buildProgramSlotLaunchPayload,
+  computeProgramFtpProgression,
+  computeProgramProgress,
+  createProgramEnrollment,
+  getProgramSlotById,
+  getProgramSlotStackDurationSec,
+  getPzProgramById,
+  isWeek4FtpTestSlot,
+  markProgramSlotCompleted,
+  PZ_PROGRAMS,
+  PzProgram,
+  PzProgramSlot,
+  toggleProgramSlotCompletion,
+} from './engine/pzPrograms';
 import {
   filterAndSortRoutes,
   requiresParentStartGate,
@@ -156,6 +174,7 @@ class HomeRoadsApp {
   /** Set while rides from an older version of the app are still being added to `rides`. */
   private rideIndexing: Promise<void> | null = null;
   private workouts: Workout[] = [];
+  private programEnrollments: Record<string, ProgramEnrollment> = {};
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
   private stravaOAuth: StravaOAuthStatus = {
     configured: false,
@@ -188,7 +207,22 @@ class HomeRoadsApp {
   /** What the rider last asked to open; an earlier one still loading is dropped. */
   private opening: string | null = null;
   private pendingCheckpoint: ActiveRideCheckpoint | null = null;
-  private lastRideFinish: (RideFinishResult & { newPrs: NewPrAchievement[] }) | null = null;
+  private lastRideFinish:
+    | (RideFinishResult & {
+        newPrs: NewPrAchievement[];
+        programCompletion?: {
+          programId: string;
+          programName: string;
+          slotId: string;
+          slotTitle: string;
+          completedCount: number;
+          totalCount: number;
+          pct: number;
+          isProgramComplete: boolean;
+          isWeek4FtpTest: boolean;
+        } | null;
+      })
+    | null = null;
   private detailRide: Ride | null = null;
   private calendarYear = new Date().getFullYear();
   private calendarMonth = new Date().getMonth();
@@ -205,7 +239,10 @@ class HomeRoadsApp {
   private mapSearchQuery = '';
   private mapSearchBusy = false;
 
-  // Workouts filter & visual step builder state
+  // Workouts filter, Power Zone programs & visual step builder state
+  private workoutsView: 'library' | 'programs' = 'library';
+  private previewProgramId = 'discover-pz';
+  private expandedProgramWeeks: Record<string, Record<number, boolean>> = {};
   private workoutCategoryFilter = 'all';
   private workoutDurationFilter: WorkoutDurationFilter = 'all';
   private workoutSearchQuery = '';
@@ -268,21 +305,24 @@ class HomeRoadsApp {
     // Starts now but is never awaited here: the first screen must not depend on it.
     const stravaStatus = fetchStravaOAuthStatus();
     await localStore.init();
-    const [profiles, routes, bakes, rideList, workouts, settings, resSamples] = await Promise.all([
-      localStore.getProfiles(),
-      localStore.getRoutes(),
-      localStore.getAllBakes(),
-      localStore.getRideSummaries(),
-      localStore.getWorkouts(),
-      localStore.getSettings(),
-      localStore.getResistanceSamples(),
-    ]);
+    const [profiles, routes, bakes, rideList, workouts, settings, resSamples, programEnrollments] =
+      await Promise.all([
+        localStore.getProfiles(),
+        localStore.getRoutes(),
+        localStore.getAllBakes(),
+        localStore.getRideSummaries(),
+        localStore.getWorkouts(),
+        localStore.getSettings(),
+        localStore.getResistanceSamples(),
+        localStore.getAllProgramEnrollments(),
+      ]);
 
     this.profiles = profiles;
     this.routes = routes;
     this.bakes = new Map(bakes.map((b) => [b.routeId, b]));
     this.rides = rideList.rides;
     this.workouts = workouts;
+    this.programEnrollments = programEnrollments;
     this.settings = settings;
     this.resistanceMap = new LearnedResistanceMap(resSamples);
 
@@ -311,7 +351,62 @@ class HomeRoadsApp {
         const newPrs = detectNewRidePrs(res.ride, priorRides, this.routes);
         await this.reloadRides();
         this.pendingCheckpoint = null;
-        this.lastRideFinish = { ...res, newPrs };
+
+        let programCompletion: {
+          programId: string;
+          programName: string;
+          slotId: string;
+          slotTitle: string;
+          completedCount: number;
+          totalCount: number;
+          pct: number;
+          isProgramComplete: boolean;
+          isWeek4FtpTest: boolean;
+        } | null = null;
+
+        const pCtx = res.programContext ?? res.ride.programContext ?? null;
+        if (pCtx) {
+          const enrollment = this.programEnrollments[res.ride.profileId];
+          const program = getPzProgramById(pCtx.programId);
+          const slot = getProgramSlotById(pCtx.programId, pCtx.slotId);
+          if (enrollment && enrollment.active && program && slot && enrollment.programId === program.id) {
+            const outputKj = Math.round(getRideOutputKj(res.ride) * 10) / 10;
+            const isW4Test = isWeek4FtpTestSlot(program.id, slot.id);
+            const updated = markProgramSlotCompleted(
+              enrollment,
+              slot.id,
+              {
+                completedAt: new Date().toISOString(),
+                rideId: res.ride.id,
+                outputKj,
+                ...(res.ride.workoutAdherencePct != null
+                  ? { adherencePct: res.ride.workoutAdherencePct }
+                  : {}),
+              },
+              { isWeek4FtpTest: isW4Test }
+            );
+            try {
+              await localStore.saveProgramEnrollment(res.ride.profileId, updated);
+              this.programEnrollments[res.ride.profileId] = updated;
+            } catch (err) {
+              console.warn('Could not save program completion', err);
+            }
+            const progress = computeProgramProgress(program, updated);
+            programCompletion = {
+              programId: program.id,
+              programName: program.name,
+              slotId: slot.id,
+              slotTitle: slot.title,
+              completedCount: progress.completedCount,
+              totalCount: progress.totalCount,
+              pct: progress.pct,
+              isProgramComplete: progress.isComplete,
+              isWeek4FtpTest: isW4Test,
+            };
+          }
+        }
+
+        this.lastRideFinish = { ...res, newPrs, programCompletion };
         this.render();
       },
       onExitFlyThrough: () => {
@@ -695,7 +790,11 @@ class HomeRoadsApp {
   private async launchRide(
     resume?: ActiveRideCheckpoint,
     parentApproved = false,
-    useStack = false
+    useStack = false,
+    launchExtra?: {
+      workoutOverride?: Workout;
+      programContext?: ProgramRideContext | null;
+    }
   ): Promise<void> {
     // Unlock Web Audio synchronously within the user gesture before any await
     this.rideController.unlockAudio();
@@ -726,6 +825,8 @@ class HomeRoadsApp {
       };
     } else if (resume?.workoutId) {
       workout = this.workouts.find((w) => w.id === resume.workoutId) || this.selectedWorkout;
+    } else if (launchExtra?.workoutOverride) {
+      workout = launchExtra.workoutOverride;
     } else if (useStack && this.getStackedWorkouts().length > 0) {
       workout = buildStackedWorkout(this.getStackedWorkouts());
     } else {
@@ -733,6 +834,9 @@ class HomeRoadsApp {
     }
 
     const activeWorkout = profile.kidMode ? this.workouts[0] : workout;
+    const programContext = profile.kidMode
+      ? null
+      : resume?.programContext ?? launchExtra?.programContext ?? null;
     const loopRoute =
       resume?.loopRoute !== undefined
         ? resume.loopRoute
@@ -828,6 +932,7 @@ class HomeRoadsApp {
           loopRoute,
           targetDurationSec,
           hudOnlyMode: Boolean(this.settings.hudOnlyMode),
+          programContext,
         });
       }
     );
@@ -1154,6 +1259,589 @@ class HomeRoadsApp {
     `;
   }
 
+  private getActiveProgramEnrollment(profileId = this.activeProfile?.id): ProgramEnrollment | null {
+    if (!profileId) return null;
+    const enr = this.programEnrollments[profileId];
+    return enr && enr.active ? enr : null;
+  }
+
+  private isProgramWeekExpanded(programId: string, week: number, defaultWeek: number): boolean {
+    const map = this.expandedProgramWeeks[programId];
+    if (map && typeof map[week] === 'boolean') return map[week];
+    return week === defaultWeek;
+  }
+
+  private setProgramWeekExpanded(programId: string, week: number, expanded: boolean): void {
+    if (!this.expandedProgramWeeks[programId]) {
+      this.expandedProgramWeeks[programId] = {};
+    }
+    this.expandedProgramWeeks[programId][week] = expanded;
+  }
+
+  private async enrollInProgram(programId: string): Promise<void> {
+    const p = this.activeProfile;
+    const targetProg = getPzProgramById(programId);
+    if (!p || !targetProg) return;
+    const existing = this.getActiveProgramEnrollment(p.id);
+    if (existing && existing.programId === programId) {
+      this.workoutsView = 'programs';
+      this.render();
+      return;
+    }
+    if (existing && Object.keys(existing.completedSlots || {}).length > 0) {
+      const existingProg = getPzProgramById(existing.programId);
+      const ok = window.confirm(
+        `Switch from "${existingProg?.name || existing.programId}" (${Object.keys(existing.completedSlots).length} rides logged) to "${targetProg.name}"? Your new enrollment will start fresh at your current FTP (${p.ftpW} W).`
+      );
+      if (!ok) return;
+    }
+    const enrollment = createProgramEnrollment(programId, p.ftpW);
+    await localStore.saveProgramEnrollment(p.id, enrollment);
+    this.programEnrollments[p.id] = enrollment;
+    this.expandedProgramWeeks[programId] = { 1: true, 2: false, 3: false, 4: false };
+    this.workoutsView = 'programs';
+    this.toast(`Enrolled in ${targetProg.name}! Starting FTP: ${enrollment.startingFtp} W.`);
+    this.render();
+  }
+
+  private async resetActiveProgram(): Promise<void> {
+    const p = this.activeProfile;
+    const existing = this.getActiveProgramEnrollment(p?.id);
+    if (!p || !existing) return;
+    const prog = getPzProgramById(existing.programId);
+    const ok = window.confirm(
+      `Reset all progress in "${prog?.name || existing.programId}" and restart from Week 1 at your current FTP (${p.ftpW} W)? Recorded rides stay in your ride history.`
+    );
+    if (!ok) return;
+    const fresh = createProgramEnrollment(existing.programId, p.ftpW);
+    await localStore.saveProgramEnrollment(p.id, fresh);
+    this.programEnrollments[p.id] = fresh;
+    this.expandedProgramWeeks[existing.programId] = { 1: true, 2: false, 3: false, 4: false };
+    this.toast(`Reset ${prog?.name || 'program'} progress.`);
+    this.render();
+  }
+
+  private async leaveActiveProgram(): Promise<void> {
+    const p = this.activeProfile;
+    const existing = this.getActiveProgramEnrollment(p?.id);
+    if (!p || !existing) return;
+    const prog = getPzProgramById(existing.programId);
+    const ok = window.confirm(
+      `Leave "${prog?.name || existing.programId}"? Your recorded rides will stay in Weekly Check-In.`
+    );
+    if (!ok) return;
+    await localStore.deleteProgramEnrollment(p.id);
+    delete this.programEnrollments[p.id];
+    this.toast(`Left ${prog?.name || 'program'}.`);
+    this.render();
+  }
+
+  private async toggleProgramSlot(programId: string, slotId: string): Promise<void> {
+    const p = this.activeProfile;
+    const existing = this.getActiveProgramEnrollment(p?.id);
+    if (!p || !existing || existing.programId !== programId) return;
+    const { enrollment, completed } = toggleProgramSlotCompletion(existing, slotId);
+    await localStore.saveProgramEnrollment(p.id, enrollment);
+    this.programEnrollments[p.id] = enrollment;
+    const slot = getProgramSlotById(programId, slotId);
+    this.toast(
+      completed
+        ? `Marked "${slot?.title || 'ride'}" complete.`
+        : `Marked "${slot?.title || 'ride'}" incomplete.`
+    );
+    this.render();
+  }
+
+  private async launchProgramSlot(
+    programId: string,
+    slotId: string,
+    includeWarmupCooldown: boolean
+  ): Promise<void> {
+    const prog = getPzProgramById(programId);
+    const slot = getProgramSlotById(programId, slotId);
+    if (!prog || !slot) {
+      this.toast('Program workout not found.');
+      return;
+    }
+    // Auto-enroll if the profile isn't enrolled in any program yet
+    if (this.activeProfile && !this.activeProfile.kidMode && !this.getActiveProgramEnrollment(this.activeProfile.id)) {
+      const autoEnr = createProgramEnrollment(programId, this.activeProfile.ftpW);
+      await localStore.saveProgramEnrollment(this.activeProfile.id, autoEnr);
+      this.programEnrollments[this.activeProfile.id] = autoEnr;
+    }
+    try {
+      const payload = buildProgramSlotLaunchPayload(
+        programId,
+        slot,
+        this.workouts,
+        includeWarmupCooldown
+      );
+      await this.launchRide(undefined, false, false, {
+        workoutOverride: payload.workout,
+        programContext: payload.programContext,
+      });
+    } catch (err) {
+      this.toast(`Could not start program ride: ${(err as Error).message}`);
+    }
+  }
+
+  private wireProgramActionEvents(shell: Element): void {
+    shell.querySelectorAll('[data-open-programs]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.activeTab = 'workouts';
+        this.workoutsView = 'programs';
+        this.render();
+      });
+    });
+
+    shell.querySelectorAll('[data-prog-start]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const raw = (btn as HTMLElement).dataset.progStart || '';
+        const [programId, slotId] = raw.split(':');
+        if (programId && slotId) void this.launchProgramSlot(programId, slotId, false);
+      });
+    });
+
+    shell.querySelectorAll('[data-prog-start-stack]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const raw = (btn as HTMLElement).dataset.progStartStack || '';
+        const [programId, slotId] = raw.split(':');
+        if (programId && slotId) void this.launchProgramSlot(programId, slotId, true);
+      });
+    });
+
+    shell.querySelectorAll('[data-prog-enroll]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const programId = (btn as HTMLElement).dataset.progEnroll;
+        if (programId) void this.enrollInProgram(programId);
+      });
+    });
+
+    shell.querySelectorAll('[data-prog-preview]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const programId = (btn as HTMLElement).dataset.progPreview;
+        if (programId) {
+          this.previewProgramId = programId;
+          this.render();
+        }
+      });
+    });
+
+    shell.querySelectorAll('[data-prog-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const raw = (btn as HTMLElement).dataset.progToggle || '';
+        const [programId, slotId] = raw.split(':');
+        if (programId && slotId) void this.toggleProgramSlot(programId, slotId);
+      });
+    });
+
+    shell.querySelectorAll('[data-prog-week-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const raw = (btn as HTMLElement).dataset.progWeekToggle || '';
+        const [programId, weekStr, defStr] = raw.split(':');
+        const week = Number(weekStr);
+        const defWeek = Number(defStr) || 1;
+        if (programId && week >= 1 && week <= 4) {
+          const cur = this.isProgramWeekExpanded(programId, week, defWeek);
+          this.setProgramWeekExpanded(programId, week, !cur);
+          this.render();
+        }
+      });
+    });
+
+    shell.querySelector('#prog-expand-all-btn')?.addEventListener('click', () => {
+      const pid = (shell.querySelector('#prog-expand-all-btn') as HTMLElement)?.dataset.progId;
+      if (!pid) return;
+      this.expandedProgramWeeks[pid] = { 1: true, 2: true, 3: true, 4: true };
+      this.render();
+    });
+
+    shell.querySelector('#prog-collapse-all-btn')?.addEventListener('click', () => {
+      const pid = (shell.querySelector('#prog-collapse-all-btn') as HTMLElement)?.dataset.progId;
+      if (!pid) return;
+      this.expandedProgramWeeks[pid] = { 1: false, 2: false, 3: false, 4: false };
+      this.render();
+    });
+
+    shell.querySelector('#prog-reset-btn')?.addEventListener('click', () => {
+      void this.resetActiveProgram();
+    });
+
+    shell.querySelector('#prog-leave-btn')?.addEventListener('click', () => {
+      void this.leaveActiveProgram();
+    });
+
+    shell.querySelectorAll('[data-open-ride]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const id = (el as HTMLElement).dataset.openRide;
+        if (id) void this.openRideDetail(id);
+      });
+    });
+  }
+
+  private renderProgramUpNextBannerHtml(context: 'preride' | 'workouts'): string {
+    const p = this.activeProfile;
+    if (!p || p.kidMode) return '';
+
+    const enrollment = this.getActiveProgramEnrollment(p.id);
+    if (!enrollment) {
+      if (context !== 'preride') return '';
+      return `
+        <div class="program-promo-strip">
+          <div>
+            <strong>4-Week Power Zone Training Programs</strong>
+            <span class="muted" style="margin-left:8px;">Follow Discover or Build Your Power Zones with automatic completion &amp; FTP progression.</span>
+          </div>
+          <button type="button" class="btn btn-sm program-touch-btn" data-open-programs>Explore Programs →</button>
+        </div>
+      `;
+    }
+
+    const program = getPzProgramById(enrollment.programId);
+    if (!program) return '';
+    const progress = computeProgramProgress(program, enrollment);
+    const ftpProg = computeProgramFtpProgression(program, enrollment, p.ftpW);
+    const nextSlot = progress.nextSlot;
+    const nextWorkout = nextSlot
+      ? this.workouts.find((w) => w.id === nextSlot.workoutId)
+      : null;
+    const mainDurSec = nextWorkout ? getWorkoutDurationSec(nextWorkout) : 0;
+    const stackDurSec = nextSlot ? getProgramSlotStackDurationSec(nextSlot, this.workouts) : 0;
+
+    return `
+      <div class="program-upnext-banner" id="program-upnext-banner">
+        <div class="program-upnext-top">
+          <div style="min-width:0;">
+            <div class="program-upnext-eyebrow">
+              <span>Up Next in Your Program</span>
+              <span class="badge badge-accent">${escapeHtml(program.name)}</span>
+              <span class="badge badge-sage mono">${progress.completedCount}/${progress.totalCount} rides (${progress.pct}%)</span>
+              ${
+                ftpProg.shouldShow
+                  ? `<span class="badge ${ftpProg.deltaW >= 0 ? 'badge-sky' : 'badge-accent'} mono">FTP ${ftpProg.startFtp}W → ${ftpProg.currentFtp}W (${ftpProg.deltaW >= 0 ? '+' : ''}${ftpProg.deltaW}W)</span>`
+                  : ''
+              }
+            </div>
+            ${
+              nextSlot
+                ? `
+                <div class="program-upnext-title">
+                  Week ${nextSlot.week} · Ride ${progress.nextSlotWeekRideNumber} — ${escapeHtml(nextSlot.title)}
+                  ${mainDurSec > 0 ? `<span class="muted mono" style="font-size:13px;font-weight:600;margin-left:6px;">(${formatDuration(mainDurSec)})</span>` : ''}
+                  ${nextSlot.isFtpTest ? `<span class="badge badge-accent" style="margin-left:6px;">FTP Test</span>` : ''}
+                </div>
+                <div class="muted" style="font-size:12.5px;margin-top:2px;">${escapeHtml(nextSlot.focusNote)}</div>
+              `
+                : `
+                <div class="program-upnext-title">🏆 Program Complete! All ${progress.totalCount} rides finished.</div>
+                <div class="muted" style="font-size:12.5px;margin-top:2px;">Review your 4-week checklist, inspect FTP progression, or start the next program.</div>
+              `
+            }
+          </div>
+          <div class="btn-row program-upnext-actions">
+            ${
+              nextSlot
+                ? `
+                <button type="button" class="btn btn-primary program-touch-btn" data-prog-start="${program.id}:${nextSlot.id}">Start Ride →</button>
+                <button type="button" class="btn btn-sage program-touch-btn" data-prog-start-stack="${program.id}:${nextSlot.id}" title="Launch Warmup → Main → Cooldown as one continuous class stack">
+                  Start with Warmup/Cooldown${stackDurSec > mainDurSec ? ` (${Math.round(stackDurSec / 60)}m)` : ''}
+                </button>
+              `
+                : ''
+            }
+            <button type="button" class="btn program-touch-btn" data-open-programs>View Program</button>
+          </div>
+        </div>
+        <div class="program-progress-track" aria-label="Program progress ${progress.pct}%">
+          <div class="program-progress-fill" style="width:${progress.pct}%;"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderProgramsViewHtml(): string {
+    const p = this.activeProfile;
+    if (p.kidMode) {
+      return `
+        <div class="callout callout-sky">
+          <strong>Kid Mode Active (${escapeHtml(p.name)}):</strong> Structured Power Zone programs are tailored for adult FTP-based profiles. Switch to an adult profile to enroll in 4-week Power Zone training.
+        </div>
+      `;
+    }
+
+    const enrollment = this.getActiveProgramEnrollment(p.id);
+    const activeProgram = enrollment ? getPzProgramById(enrollment.programId) ?? null : null;
+    const displayedProgram: PzProgram =
+      activeProgram ?? getPzProgramById(this.previewProgramId) ?? PZ_PROGRAMS[0];
+    const isEnrolledInDisplayed = Boolean(enrollment && activeProgram?.id === displayedProgram.id);
+
+    const progress = isEnrolledInDisplayed
+      ? computeProgramProgress(displayedProgram, enrollment!)
+      : computeProgramProgress(displayedProgram, createProgramEnrollment(displayedProgram.id, p.ftpW));
+
+    const ftpProg =
+      isEnrolledInDisplayed && enrollment
+        ? computeProgramFtpProgression(displayedProgram, enrollment, p.ftpW)
+        : null;
+
+    const pickerCardsHtml = PZ_PROGRAMS.map((prog) => {
+      const isThisEnrolled = Boolean(enrollment && enrollment.programId === prog.id);
+      const isPreviewing = !enrollment && displayedProgram.id === prog.id;
+      const progProgress = isThisEnrolled ? computeProgramProgress(prog, enrollment!) : null;
+      return `
+        <div class="program-picker-card ${isThisEnrolled ? 'active' : isPreviewing ? 'previewing' : ''}">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+            <div>
+              <div class="btn-row" style="gap:6px;margin-bottom:6px;">
+                <span class="badge">${escapeHtml(prog.level)}</span>
+                <span class="badge badge-sky">4 Weeks · ${prog.slots.length} Rides</span>
+                <span class="badge">${escapeHtml(prog.ridesPerWeekLabel)}</span>
+                ${isThisEnrolled ? '<span class="badge badge-sage">✓ Active Program</span>' : ''}
+              </div>
+              <h2 style="margin:0 0 4px;">${escapeHtml(prog.name)}</h2>
+              <div style="font-size:13px;font-weight:600;color:var(--accent);margin-bottom:6px;">${escapeHtml(prog.tagline)}</div>
+            </div>
+          </div>
+          <p class="muted" style="font-size:12.5px;margin:0 0 10px;">${escapeHtml(prog.description)}</p>
+          <div class="program-week-pill-grid">
+            ${prog.weekMeta
+              .map(
+                (wm) =>
+                  `<div class="program-week-mini"><strong>W${wm.week}</strong> <span>${escapeHtml(wm.title)}</span></div>`
+              )
+              .join('')}
+          </div>
+          ${
+            progProgress
+              ? `
+              <div style="margin-top:10px;">
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
+                  <strong>Your Progress</strong>
+                  <span class="mono">${progProgress.completedCount}/${progProgress.totalCount} rides (${progProgress.pct}%)</span>
+                </div>
+                <div class="program-progress-track">
+                  <div class="program-progress-fill" style="width:${progProgress.pct}%;"></div>
+                </div>
+              </div>
+            `
+              : ''
+          }
+          <div class="btn-row" style="margin-top:auto;padding-top:12px;">
+            ${
+              isThisEnrolled
+                ? `
+                <button type="button" class="btn program-touch-btn" id="prog-reset-btn">Reset Program</button>
+                <button type="button" class="btn btn-danger program-touch-btn" id="prog-leave-btn">Leave Program</button>
+              `
+                : `
+                <button type="button" class="btn btn-primary program-touch-btn" data-prog-enroll="${prog.id}">
+                  ${enrollment ? 'Switch to This Program' : 'Enroll in Program →'}
+                </button>
+                ${
+                  !enrollment && !isPreviewing
+                    ? `<button type="button" class="btn program-touch-btn" data-prog-preview="${prog.id}">Preview Syllabus</button>`
+                    : ''
+                }
+              `
+            }
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    const ftpCardHtml =
+      isEnrolledInDisplayed && ftpProg
+        ? `
+        <div class="program-ftp-card ${ftpProg.shouldShow ? 'highlight' : ''}">
+          <div>
+            <div class="program-upnext-eyebrow" style="margin-bottom:4px;">FTP Progression</div>
+            ${
+              ftpProg.shouldShow
+                ? `
+                <div class="program-ftp-numbers mono">
+                  <span>${ftpProg.startFtp} W</span>
+                  <span class="muted">→</span>
+                  <strong style="color:${ftpProg.deltaW >= 0 ? 'var(--sage)' : 'var(--accent)'};">${ftpProg.currentFtp} W</strong>
+                  <span class="badge ${ftpProg.deltaW > 0 ? 'badge-sage' : ftpProg.deltaW < 0 ? 'badge-danger' : 'badge-sky'}">
+                    ${ftpProg.deltaW >= 0 ? '+' : ''}${ftpProg.deltaW} W (${ftpProg.deltaPct >= 0 ? '+' : ''}${ftpProg.deltaPct}%)
+                  </span>
+                </div>
+                <div class="muted" style="font-size:12px;margin-top:3px;">
+                  ${
+                    ftpProg.hasWeek4RetestCompleted
+                      ? 'Week 4 FTP Re-Test recorded — awesome 4-week progression!'
+                      : 'Tracked from your enrolled baseline FTP to your updated profile FTP.'
+                  }
+                </div>
+              `
+                : `
+                <div class="program-ftp-numbers mono">
+                  <span>Starting FTP: <strong>${ftpProg.startFtp} W</strong></span>
+                </div>
+                <div class="muted" style="font-size:12px;margin-top:3px;">
+                  Complete the Week 4 FTP Re-Test (or update your FTP) to unlock your Start → End FTP delta.
+                </div>
+              `
+            }
+          </div>
+          <div class="mono muted" style="font-size:12px;text-align:right;">
+            Enrolled ${new Date(enrollment!.enrolledAt).toLocaleDateString()}
+          </div>
+        </div>
+      `
+        : '';
+
+    const weeksHtml = progress.weekSummaries
+      .map((wkSummary) => {
+        const expanded = this.isProgramWeekExpanded(
+          displayedProgram.id,
+          wkSummary.week,
+          progress.currentWeek
+        );
+        const weekPct =
+          wkSummary.totalCount > 0
+            ? Math.round((wkSummary.completedCount / wkSummary.totalCount) * 100)
+            : 0;
+        const slotsHtml = wkSummary.slots
+          .map((slot: PzProgramSlot, idx: number) => {
+            const workout = this.workouts.find((w) => w.id === slot.workoutId);
+            const durSec = workout ? getWorkoutDurationSec(workout) : 0;
+            const stackDurSec = getProgramSlotStackDurationSec(slot, this.workouts);
+            const comp = isEnrolledInDisplayed
+              ? enrollment!.completedSlots?.[slot.id]
+              : undefined;
+            const isCompleted = Boolean(comp);
+            const isUpNext = isEnrolledInDisplayed && progress.nextSlot?.id === slot.id;
+            const catLabel = workout
+              ? WORKOUT_CATEGORY_LABELS[workout.category] || workout.category
+              : '';
+            const compDate = comp
+              ? new Date(comp.completedAt).toLocaleDateString(undefined, {
+                  month: 'short',
+                  day: 'numeric',
+                })
+              : '';
+            const compMetrics: string[] = [];
+            if (compDate) compMetrics.push(compDate);
+            if (typeof comp?.outputKj === 'number') compMetrics.push(`${Math.round(comp.outputKj)} kJ`);
+            if (typeof comp?.adherencePct === 'number') compMetrics.push(`${comp.adherencePct}% in-zone`);
+
+            return `
+              <div class="program-slot-card ${isCompleted ? 'completed' : ''} ${isUpNext ? 'up-next' : ''}">
+                <div class="program-slot-head">
+                  <div style="min-width:0;">
+                    <div class="btn-row" style="gap:6px;margin-bottom:4px;">
+                      <span class="badge mono">Ride ${idx + 1}</span>
+                      ${durSec > 0 ? `<span class="badge mono">${formatDuration(durSec)}</span>` : ''}
+                      ${catLabel ? `<span class="badge ${slot.isFtpTest ? 'badge-accent' : workout?.category === 'pze' ? 'badge-sky' : workout?.category === 'pz-max' ? 'badge-danger' : ''}">${escapeHtml(catLabel)}</span>` : ''}
+                      ${isUpNext ? '<span class="badge badge-accent">Up Next</span>' : ''}
+                    </div>
+                    <strong style="font-size:15px;">${escapeHtml(slot.title)}</strong>
+                  </div>
+                  ${
+                    isCompleted
+                      ? comp?.rideId
+                        ? `<button type="button" class="program-comp-badge clickable program-touch-btn" data-open-ride="${escapeHtml(comp.rideId)}" title="Open recorded ride telemetry & splits">
+                            <span>✓ Completed</span>
+                            ${compMetrics.length > 0 ? `<span class="mono" style="opacity:0.9;">· ${escapeHtml(compMetrics.join(' · '))}</span>` : ''}
+                            <span style="text-decoration:underline;margin-left:2px;">View Ride →</span>
+                          </button>`
+                        : `<div class="program-comp-badge">
+                            <span>✓ Completed</span>
+                            ${compMetrics.length > 0 ? `<span class="mono" style="opacity:0.9;">· ${escapeHtml(compMetrics.join(' · '))}</span>` : ''}
+                          </div>`
+                      : ''
+                  }
+                </div>
+
+                ${workout ? buildWorkoutProfileSvg(workout.steps, p.ftpW, p.powerZones) : ''}
+
+                <div class="program-slot-focus">${escapeHtml(slot.focusNote)}</div>
+
+                <div class="btn-row program-slot-actions">
+                  <button type="button" class="btn ${isUpNext ? 'btn-primary' : 'btn-sage'} program-touch-btn" data-prog-start="${displayedProgram.id}:${slot.id}">
+                    ${isCompleted ? 'Ride Again' : 'Start Ride'}
+                  </button>
+                  <button type="button" class="btn program-touch-btn" data-prog-start-stack="${displayedProgram.id}:${slot.id}" title="Warmup → Main → Cooldown class stack">
+                    + Warmup/Cooldown${stackDurSec > durSec ? ` (${Math.round(stackDurSec / 60)}m)` : ''}
+                  </button>
+                  ${
+                    isEnrolledInDisplayed
+                      ? `<button type="button" class="btn program-touch-btn" data-prog-toggle="${displayedProgram.id}:${slot.id}">
+                          ${isCompleted ? 'Undo Complete' : 'Mark Complete'}
+                        </button>`
+                      : ''
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+        return `
+          <div class="program-week-card ${expanded ? 'expanded' : ''} ${wkSummary.isComplete ? 'complete' : ''}">
+            <button
+              type="button"
+              class="program-week-header"
+              data-prog-week-toggle="${displayedProgram.id}:${wkSummary.week}:${progress.currentWeek}"
+              aria-expanded="${expanded ? 'true' : 'false'}"
+            >
+              <div style="min-width:0;text-align:left;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span class="badge ${wkSummary.isComplete ? 'badge-sage' : wkSummary.week === progress.currentWeek && isEnrolledInDisplayed ? 'badge-accent' : ''}">Week ${wkSummary.week}</span>
+                  <strong style="font-size:15px;">${escapeHtml(wkSummary.title)}</strong>
+                </div>
+                <div class="muted" style="font-size:12px;margin-top:3px;">${escapeHtml(wkSummary.summary)}</div>
+              </div>
+              <div class="program-week-header-right">
+                <div class="mono" style="font-size:12.5px;font-weight:700;color:${wkSummary.isComplete ? 'var(--sage)' : 'var(--text)'};">
+                  ${wkSummary.completedCount}/${wkSummary.totalCount} ${wkSummary.isComplete ? '✓' : 'done'}
+                </div>
+                <div class="program-week-mini-bar">
+                  <div class="program-progress-fill" style="width:${weekPct}%;"></div>
+                </div>
+                <span class="program-week-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
+              </div>
+            </button>
+            ${expanded ? `<div class="program-slot-grid">${slotsHtml}</div>` : ''}
+          </div>
+        `;
+      })
+      .join('');
+
+    return `
+      ${isEnrolledInDisplayed ? this.renderProgramUpNextBannerHtml('workouts') : ''}
+
+      <div class="grid-2" style="margin-bottom:20px;">
+        ${pickerCardsHtml}
+      </div>
+
+      ${ftpCardHtml}
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
+          <div>
+            <h2 style="margin:0;">${escapeHtml(displayedProgram.name)} — 4-Week Schedule</h2>
+            <div class="muted" style="font-size:12.5px;margin-top:2px;">
+              ${
+                isEnrolledInDisplayed
+                  ? `${progress.completedCount} of ${progress.totalCount} rides completed (${progress.pct}%) · Launching any ride from here auto-completes its slot on finish.`
+                  : 'Previewing syllabus — enroll above to track completion, streaks, and FTP progression.'
+              }
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm program-touch-btn" id="prog-expand-all-btn" data-prog-id="${displayedProgram.id}">Expand All Weeks</button>
+            <button type="button" class="btn btn-sm program-touch-btn" id="prog-collapse-all-btn" data-prog-id="${displayedProgram.id}">Collapse All</button>
+          </div>
+        </div>
+        <div class="program-weeks-stack">
+          ${weeksHtml}
+        </div>
+      </div>
+    `;
+  }
+
   /* ========================= TAB 2: PRE-RIDE & SENSORS ========================= */
   private renderPreRideTab(): string {
     const p = this.activeProfile;
@@ -1182,6 +1870,8 @@ class HomeRoadsApp {
       <div class="callout">
         <strong>Peloton Tablet Reminder:</strong> Start <strong>Just Ride</strong> on the Peloton tablet first. The ESP32 bridge taps the RS-232 cable passively — data only flows while the tablet is in a ride, and the app never attempts to write resistance commands to the bike.
       </div>
+
+      ${this.renderProgramUpNextBannerHtml('preride')}
 
       <div class="split-layout">
         <div class="card">
@@ -1923,19 +2613,61 @@ class HomeRoadsApp {
       })
       .join('');
 
+    const activeEnrollment = this.getActiveProgramEnrollment(p.id);
+    const activeProgObj = activeEnrollment ? getPzProgramById(activeEnrollment.programId) : null;
+    const activeProgSummary =
+      activeEnrollment && activeProgObj
+        ? computeProgramProgress(activeProgObj, activeEnrollment)
+        : null;
+
+    const subViewBar = `
+      <div class="program-subnav" role="tablist" aria-label="Workouts section">
+        <button type="button" role="tab" aria-selected="${this.workoutsView === 'library' ? 'true' : 'false'}" class="program-subnav-btn ${this.workoutsView === 'library' ? 'active' : ''}" data-workouts-view="library">
+          Workout Library (${this.workouts.length})
+        </button>
+        <button type="button" role="tab" aria-selected="${this.workoutsView === 'programs' ? 'true' : 'false'}" class="program-subnav-btn ${this.workoutsView === 'programs' ? 'active' : ''}" data-workouts-view="programs">
+          4-Week Power Zone Programs
+          ${
+            activeProgSummary
+              ? `<span class="badge badge-sage mono" style="margin-left:6px;">${activeProgSummary.completedCount}/${activeProgSummary.totalCount}</span>`
+              : `<span class="badge badge-accent" style="margin-left:6px;">2 Plans</span>`
+          }
+        </button>
+      </div>
+    `;
+
+    if (this.workoutsView === 'programs') {
+      return `
+        <div class="page-header">
+          <div>
+            <h1>4-Week Power Zone Training Programs</h1>
+            <p>Structured Peloton-style Power Zone progressions built directly from your workout library, with one-tap Warmup → Main → Cooldown class stacks and FTP progression tracking.</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn program-touch-btn" data-workouts-view="library">← Back to Workout Library</button>
+          </div>
+        </div>
+        ${subViewBar}
+        ${this.renderProgramsViewHtml()}
+      `;
+    }
+
     return `
       <div class="page-header">
         <div>
-          <h1>Workouts, Visual Builder &amp; Learned Resistance Map</h1>
-          <p>Peloton-style Power Zone, Tabata/HIIT, Climb, and Low Impact library with 7-zone SVG profiles, .zwo/.mrc/.erg file import, and a visual step builder.</p>
+          <h1>Workouts, Programs, Visual Builder &amp; Resistance Map</h1>
+          <p>Peloton-style 4-week Power Zone programs, structured workout library with 7-zone SVG profiles, .zwo/.mrc/.erg file import, and a visual step builder.</p>
         </div>
         <div class="btn-row">
-          <label class="btn btn-primary" style="cursor:pointer;">
+          <label class="btn btn-primary program-touch-btn" style="cursor:pointer;">
             + Import .zwo / .mrc / .erg / .json
             <input type="file" id="workout-file-input" accept=".zwo,.mrc,.erg,.json" style="display:none;" />
           </label>
         </div>
       </div>
+
+      ${subViewBar}
+      ${this.renderProgramUpNextBannerHtml('workouts')}
 
       <div class="card" style="margin-bottom:20px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
@@ -2767,6 +3499,7 @@ class HomeRoadsApp {
       const startHandler = () => void this.launchRide();
       shell.querySelector('#preride-start-btn')?.addEventListener('click', startHandler);
       shell.querySelector('#preride-start-btn-2')?.addEventListener('click', startHandler);
+      this.wireProgramActionEvents(shell);
       this.updateSignalHealthPanel();
     }
 
@@ -2867,6 +3600,18 @@ class HomeRoadsApp {
     }
 
     if (this.activeTab === 'workouts') {
+      shell.querySelectorAll('[data-workouts-view]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const next = (btn as HTMLElement).dataset.workoutsView;
+          if (next === 'library' || next === 'programs') {
+            this.workoutsView = next;
+            this.render();
+          }
+        });
+      });
+
+      this.wireProgramActionEvents(shell);
+
       shell.querySelector('#workout-search-input')?.addEventListener('input', (e) => {
         const input = e.target as HTMLInputElement;
         const pos = input.selectionStart ?? input.value.length;
@@ -3216,6 +3961,14 @@ class HomeRoadsApp {
           ...(prevHistory.length > 0 ? { ftpHistory: prevHistory } : {}),
         };
         await localStore.saveProfile(updated);
+        if (nextFtpW !== this.activeProfile.ftpW) {
+          const activeEnr = this.getActiveProgramEnrollment(updated.id);
+          if (activeEnr) {
+            const updatedEnr = applyProgramFtpUpdate(activeEnr, nextFtpW);
+            await localStore.saveProgramEnrollment(updated.id, updatedEnr);
+            this.programEnrollments[updated.id] = updatedEnr;
+          }
+        }
         this.profiles = await localStore.getProfiles();
         this.toast(`Saved profile "${updated.name}"`);
         this.render();
@@ -3282,25 +4035,32 @@ class HomeRoadsApp {
         try {
           const text = await file.text();
           const summary = await localStore.importBackup(text, mode);
-          const [profiles, routes, rideList, workouts, settings, resSamples] = await Promise.all([
-            localStore.getProfiles(),
-            localStore.getRoutes(),
-            localStore.getRideSummaries(),
-            localStore.getWorkouts(),
-            localStore.getSettings(),
-            localStore.getResistanceSamples(),
-          ]);
+          const [profiles, routes, rideList, workouts, settings, resSamples, programEnrollments] =
+            await Promise.all([
+              localStore.getProfiles(),
+              localStore.getRoutes(),
+              localStore.getRideSummaries(),
+              localStore.getWorkouts(),
+              localStore.getSettings(),
+              localStore.getResistanceSamples(),
+              localStore.getAllProgramEnrollments(),
+            ]);
           this.profiles = profiles;
           this.routes = routes;
           this.rides = rideList.rides;
           this.workouts = workouts;
+          this.programEnrollments = programEnrollments;
           this.settings = settings;
           this.resistanceMap = new LearnedResistanceMap(resSamples);
           if (!this.profiles.some((p) => p.id === this.settings.activeProfileId) && this.profiles[0]) {
             this.settings.activeProfileId = this.profiles[0].id;
           }
+          const progNote =
+            summary.programEnrollments > 0
+              ? `, ${summary.programEnrollments} program${summary.programEnrollments === 1 ? '' : 's'}`
+              : '';
           this.toast(
-            `Restored backup (${summary.rides} rides, ${summary.routes} routes, ${summary.workouts} workouts, ${summary.profiles} profiles).`
+            `Restored backup (${summary.rides} rides, ${summary.routes} routes, ${summary.workouts} workouts, ${summary.profiles} profiles${progNote}).`
           );
           this.render();
         } catch (err) {
@@ -3854,7 +4614,7 @@ class HomeRoadsApp {
 
     // Ride Finished Summary Modal
     if (this.lastRideFinish) {
-      const { ride, suggestedFtpW, completedRoute, newPrs } = this.lastRideFinish;
+      const { ride, suggestedFtpW, completedRoute, newPrs, programCompletion } = this.lastRideFinish;
       const p = this.profiles.find((x) => x.id === ride.profileId) || this.activeProfile;
       const analytics = computeRideAnalytics(ride, p.ftpW);
       html += `
@@ -3867,6 +4627,36 @@ class HomeRoadsApp {
               </div>
               <button class="btn btn-sm" id="close-summary-btn">Close</button>
             </div>
+
+            ${
+              programCompletion
+                ? `
+                <div class="program-complete-banner">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                    <strong style="font-size:14px;">
+                      ${
+                        programCompletion.isProgramComplete
+                          ? `🏆 Program Complete! ${programCompletion.completedCount}/${programCompletion.totalCount} rides finished!`
+                          : `🎯 Program Progress: ${programCompletion.completedCount}/${programCompletion.totalCount} rides complete!`
+                      }
+                    </strong>
+                    <span class="badge badge-sage mono">${programCompletion.pct}%</span>
+                  </div>
+                  <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+                    <strong>${escapeHtml(programCompletion.programName)}</strong> · Completed <em>${escapeHtml(programCompletion.slotTitle)}</em>
+                    ${
+                      programCompletion.isWeek4FtpTest && suggestedFtpW
+                        ? ' · Tap Update Profile FTP below to record your Program FTP Progression!'
+                        : ''
+                    }
+                  </div>
+                  <div class="program-progress-track">
+                    <div class="program-progress-fill" style="width:${programCompletion.pct}%;"></div>
+                  </div>
+                </div>
+              `
+                : ''
+            }
 
             ${
               newPrs.length > 0
@@ -3973,6 +4763,7 @@ class HomeRoadsApp {
               <button class="btn" id="summary-strava-btn">Upload to Strava</button>
               <button class="btn" id="summary-intervals-btn">Upload to Intervals.icu</button>
               <button class="btn" id="summary-detail-btn">Telemetry Graphs</button>
+              ${programCompletion ? '<button class="btn btn-sage" id="summary-program-btn">View Program</button>' : ''}
               <button class="btn btn-sage" id="summary-weekly-btn">Weekly Check-In</button>
             </div>
           </div>
@@ -4305,6 +5096,12 @@ class HomeRoadsApp {
         this.detailRide = ride;
         this.renderModal();
       });
+      modalRoot.querySelector('#summary-program-btn')?.addEventListener('click', () => {
+        this.lastRideFinish = null;
+        this.activeTab = 'workouts';
+        this.workoutsView = 'programs';
+        this.render();
+      });
       modalRoot.querySelector('#summary-weekly-btn')?.addEventListener('click', () => {
         this.lastRideFinish = null;
         this.activeTab = 'weekly';
@@ -4323,6 +5120,12 @@ class HomeRoadsApp {
         prevHistory.push({ date: new Date().toISOString(), ftpW: suggestedFtpW });
         const prof: Profile = { ...targetProfile, ftpW: suggestedFtpW, ftpHistory: prevHistory };
         await localStore.saveProfile(prof);
+        const activeEnr = this.getActiveProgramEnrollment(targetProfile.id);
+        if (activeEnr) {
+          const updatedEnr = applyProgramFtpUpdate(activeEnr, suggestedFtpW);
+          await localStore.saveProgramEnrollment(targetProfile.id, updatedEnr);
+          this.programEnrollments[targetProfile.id] = updatedEnr;
+        }
         this.profiles = await localStore.getProfiles();
         this.toast(`Updated ${prof.name}'s FTP to ${suggestedFtpW} W!`);
         this.lastRideFinish = null;
