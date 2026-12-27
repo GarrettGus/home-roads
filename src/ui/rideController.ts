@@ -5,6 +5,7 @@ import {
   CameraMode,
   GhostConfig,
   Profile,
+  ProgramRideContext,
   ResistanceSample,
   Ride,
   RideSample,
@@ -123,12 +124,15 @@ export interface RideLaunchOptions {
   hudOnlyMode?: boolean;
   /** Optional existing standard-duration PR reference for Live PR Pacemaker (±kJ). */
   prPace?: PrPaceReference | null;
+  /** Optional Power Zone training program slot context carried through ride & checkpoint. */
+  programContext?: ProgramRideContext | null;
 }
 
 export interface RideFinishResult {
   ride: Ride;
   suggestedFtpW: number | null;
   completedRoute: boolean;
+  programContext?: ProgramRideContext | null;
 }
 
 export class RideController {
@@ -180,6 +184,7 @@ export class RideController {
   private sumResistancePct = 0;
   private resistanceSampleCount = 0;
   private prPace: PrPaceReference | null = null;
+  private programContext: ProgramRideContext | null = null;
   private hudDelegationWired = false;
 
   private physicsState: PhysicsState = { speedMps: 0, distanceM: 0, paused: true };
@@ -441,6 +446,11 @@ export class RideController {
       Array.isArray(this.settings.hudCollapsedPanels) ? this.settings.hudCollapsedPanels : []
     );
     this.prPace = opts.prPace ?? null;
+    this.programContext = opts.programContext
+      ? { ...opts.programContext }
+      : opts.resumeCheckpoint?.programContext
+      ? { ...opts.resumeCheckpoint.programContext }
+      : null;
     this.lastActiveClassTitle = null;
     this.classTransitionBanner = null;
 
@@ -1149,6 +1159,7 @@ export class RideController {
         ? { workoutBiasPct: this.workoutBiasPct }
         : {}),
       ...(stackedWorkoutNames.length > 1 ? { stackedWorkoutNames } : {}),
+      ...(this.programContext ? { programContext: { ...this.programContext } } : {}),
     };
 
     // The learned table is a nice-to-have; never let it block saving the ride.
@@ -1180,15 +1191,23 @@ export class RideController {
       console.warn('Could not clear ride checkpoint after save', err);
     }
 
-    const suggestedFtpW =
-      this.workout.category === 'ftp-test'
-        ? suggestFtpFromTest(this.workout.id, this.ftpTestPowerSamples)
-        : null;
+    const hasFtpTestSteps =
+      this.workout.category === 'ftp-test' ||
+      this.workout.steps.some((s) => s.isFtpTestBlock);
+    const ftpTestWorkoutId = this.workout.id.includes('ramp-test') ? 'ramp-test' : this.workout.id;
+    const suggestedFtpW = hasFtpTestSteps
+      ? suggestFtpFromTest(ftpTestWorkoutId, this.ftpTestPowerSamples)
+      : null;
 
     const actuallyCompleted =
       completedRoute || (this.route.lengthM > 0 && this.physicsState.distanceM >= this.route.lengthM * 0.98);
 
-    this.onFinishCb?.({ ride, suggestedFtpW, completedRoute: actuallyCompleted });
+    this.onFinishCb?.({
+      ride,
+      suggestedFtpW,
+      completedRoute: actuallyCompleted,
+      programContext: this.programContext ? { ...this.programContext } : null,
+    });
   }
 
   public exitFlyThrough(): void {
@@ -1246,6 +1265,7 @@ export class RideController {
           }
         : {}),
       ...(stackedNames.length > 1 ? { stackedWorkoutNames: stackedNames } : {}),
+      ...(this.programContext ? { programContext: { ...this.programContext } } : {}),
     };
   }
 

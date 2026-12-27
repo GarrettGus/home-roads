@@ -1,6 +1,8 @@
 import {
   AppSettings,
   Profile,
+  ProgramEnrollment,
+  ProgramRideContext,
   ResistanceSample,
   Ride,
   RideSummary,
@@ -10,6 +12,7 @@ import {
   WorkoutStep,
 } from '../types';
 import { buildPresetRoutes, DEFAULT_PROFILES, DEFAULT_WORKOUTS } from '../data/presets';
+import { mergeProgramEnrollmentsForImport } from '../engine/pzPrograms';
 
 const DB_NAME = 'home-roads-db';
 const DB_VERSION = 1;
@@ -59,6 +62,8 @@ export interface HomeRoadsBackup {
   workouts: Workout[];
   resistanceSamples: ResistanceSample[];
   settings: AppSettings;
+  /** Per-profile Power Zone training program enrollments (keyed by profileId). */
+  programEnrollments?: Record<string, ProgramEnrollment>;
 }
 
 export interface BackupImportSummary {
@@ -67,6 +72,7 @@ export interface BackupImportSummary {
   rides: number;
   workouts: number;
   resistanceSamples: number;
+  programEnrollments: number;
 }
 
 function cloneSettings(settings: AppSettings): AppSettings {
@@ -218,6 +224,22 @@ export function parseBackupPayload(input: string | unknown): HomeRoadsBackup {
         }
       : { ...DEFAULT_SETTINGS };
 
+  const programEnrollments: Record<string, ProgramEnrollment> = {};
+  if (obj.programEnrollments && typeof obj.programEnrollments === 'object' && !Array.isArray(obj.programEnrollments)) {
+    for (const [profileId, rawVal] of Object.entries(obj.programEnrollments as Record<string, unknown>)) {
+      if (isProgramEnrollment(rawVal)) {
+        programEnrollments[profileId] = {
+          programId: rawVal.programId,
+          enrolledAt: rawVal.enrolledAt,
+          startingFtp: rawVal.startingFtp,
+          ...(typeof rawVal.endingFtp === 'number' ? { endingFtp: rawVal.endingFtp } : {}),
+          completedSlots: { ...(rawVal.completedSlots || {}) },
+          active: Boolean(rawVal.active),
+        };
+      }
+    }
+  }
+
   return {
     schema: BACKUP_SCHEMA_VERSION,
     exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : new Date().toISOString(),
@@ -230,6 +252,7 @@ export function parseBackupPayload(input: string | unknown): HomeRoadsBackup {
     workouts: obj.workouts as Workout[],
     resistanceSamples,
     settings,
+    ...(Object.keys(programEnrollments).length > 0 ? { programEnrollments } : {}),
   };
 }
 
@@ -261,9 +284,44 @@ const CHECKPOINT_MAX_AGE_MS = 12 * 3600 * 1000;
  * need a higher DB_VERSION, which an older build of the app cannot open at all.
  */
 const RIDE_SUMMARY_PREFIX = 'rideSummary:';
+/** Per-profile Power Zone program enrollments live in the meta store so DB_VERSION stays 1. */
+const PROGRAM_ENROLLMENT_PREFIX = 'programEnrollment:';
 /** Raise this when the summary's shape changes: records of another version are rebuilt. */
 const RIDE_SUMMARY_VERSION = 1;
 const RIDES_PER_BATCH = 10;
+
+interface ProgramEnrollmentRecord {
+  key: string;
+  value: ProgramEnrollment;
+}
+
+function isProgramEnrollment(value: unknown): value is ProgramEnrollment {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const e = value as ProgramEnrollment;
+  return (
+    typeof e.programId === 'string' &&
+    e.programId.length > 0 &&
+    typeof e.enrolledAt === 'string' &&
+    typeof e.startingFtp === 'number' &&
+    Number.isFinite(e.startingFtp) &&
+    (e.endingFtp === undefined || (typeof e.endingFtp === 'number' && Number.isFinite(e.endingFtp))) &&
+    typeof e.active === 'boolean' &&
+    Boolean(e.completedSlots) &&
+    typeof e.completedSlots === 'object' &&
+    !Array.isArray(e.completedSlots)
+  );
+}
+
+function isProgramRideContext(value: unknown): value is ProgramRideContext {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const c = value as ProgramRideContext;
+  return (
+    typeof c.programId === 'string' &&
+    c.programId.length > 0 &&
+    typeof c.slotId === 'string' &&
+    c.slotId.length > 0
+  );
+}
 
 interface RideSummaryRecord {
   key: string;
@@ -304,6 +362,8 @@ export interface ActiveRideCheckpoint {
   workoutName?: string | null;
   workoutSteps?: WorkoutStep[];
   stackedWorkoutNames?: string[];
+  /** Optional Power Zone training program slot associated with this in-progress ride. */
+  programContext?: ProgramRideContext | null;
 }
 
 /** What one running ride has stored so far. Every started or resumed ride needs its own. */
@@ -378,7 +438,8 @@ function isActiveRideCheckpoint(value: unknown): value is ActiveRideCheckpoint {
     (cp.workoutBiasPct === undefined || typeof cp.workoutBiasPct === 'number') &&
     (cp.workoutName === undefined || cp.workoutName === null || typeof cp.workoutName === 'string') &&
     (cp.workoutSteps === undefined || Array.isArray(cp.workoutSteps)) &&
-    (cp.stackedWorkoutNames === undefined || Array.isArray(cp.stackedWorkoutNames))
+    (cp.stackedWorkoutNames === undefined || Array.isArray(cp.stackedWorkoutNames)) &&
+    (cp.programContext === undefined || cp.programContext === null || isProgramRideContext(cp.programContext))
   );
 }
 
@@ -733,6 +794,47 @@ class LocalStore {
     await this.put(STORES.meta, { key: 'settings', value: settings });
   }
 
+  // Per-profile Power Zone training program enrollments
+  async getProgramEnrollment(profileId: string): Promise<ProgramEnrollment | null> {
+    const rec = await this.getByKey<ProgramEnrollmentRecord>(
+      STORES.meta,
+      PROGRAM_ENROLLMENT_PREFIX + profileId
+    );
+    return rec && isProgramEnrollment(rec.value) ? rec.value : null;
+  }
+
+  async getAllProgramEnrollments(): Promise<Record<string, ProgramEnrollment>> {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORES.meta, 'readonly');
+      const req = tx
+        .objectStore(STORES.meta)
+        .getAll(IDBKeyRange.bound(PROGRAM_ENROLLMENT_PREFIX, `${PROGRAM_ENROLLMENT_PREFIX}\uffff`));
+      req.onsuccess = () => {
+        const out: Record<string, ProgramEnrollment> = {};
+        for (const rec of (req.result as ProgramEnrollmentRecord[]) || []) {
+          if (rec && typeof rec.key === 'string' && isProgramEnrollment(rec.value)) {
+            const profileId = rec.key.slice(PROGRAM_ENROLLMENT_PREFIX.length);
+            if (profileId) out[profileId] = rec.value;
+          }
+        }
+        resolve(out);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveProgramEnrollment(profileId: string, enrollment: ProgramEnrollment): Promise<void> {
+    await this.put<ProgramEnrollmentRecord>(STORES.meta, {
+      key: PROGRAM_ENROLLMENT_PREFIX + profileId,
+      value: enrollment,
+    });
+  }
+
+  async deleteProgramEnrollment(profileId: string): Promise<void> {
+    await this.del(STORES.meta, PROGRAM_ENROLLMENT_PREFIX + profileId);
+  }
+
   // Crash/reload recovery checkpoint (per spec: restore ride state after a reload).
   // Stored in IndexedDB so multi-hour 1 Hz sample arrays are not bound by localStorage quota.
   // Saves of one session must not overlap. Everything is one transaction: a crash or a
@@ -889,14 +991,16 @@ class LocalStore {
    */
   async exportBackup(options?: { includeCredentials?: boolean }): Promise<HomeRoadsBackup> {
     const includeCredentials = Boolean(options?.includeCredentials);
-    const [profiles, routes, rides, workouts, resistanceSamples, settings] = await Promise.all([
-      this.getAll<Profile>(STORES.profiles),
-      this.getAll<Route>(STORES.routes),
-      this.getAll<Ride>(STORES.rides),
-      this.getAll<Workout>(STORES.workouts),
-      this.getAll<ResistanceSample>(STORES.resistance),
-      this.getSettings(),
-    ]);
+    const [profiles, routes, rides, workouts, resistanceSamples, settings, programEnrollments] =
+      await Promise.all([
+        this.getAll<Profile>(STORES.profiles),
+        this.getAll<Route>(STORES.routes),
+        this.getAll<Ride>(STORES.rides),
+        this.getAll<Workout>(STORES.workouts),
+        this.getAll<ResistanceSample>(STORES.resistance),
+        this.getSettings(),
+        this.getAllProgramEnrollments(),
+      ]);
     const exportedSettings = includeCredentials
       ? cloneSettings(settings)
       : sanitizeSettingsForBackup(settings);
@@ -910,6 +1014,7 @@ class LocalStore {
       workouts,
       resistanceSamples,
       settings: exportedSettings,
+      ...(Object.keys(programEnrollments).length > 0 ? { programEnrollments } : {}),
     };
   }
 
@@ -923,9 +1028,12 @@ class LocalStore {
     mode: 'merge' | 'replace' = 'merge'
   ): Promise<BackupImportSummary> {
     const backup = parseBackupPayload(input);
-    const [existingSettings, existingResistance] = await Promise.all([
+    const [existingSettings, existingResistance, existingEnrollments] = await Promise.all([
       this.getSettings(),
       mode === 'merge' ? this.getResistanceSamples() : Promise.resolve<ResistanceSample[]>([]),
+      mode === 'merge'
+        ? this.getAllProgramEnrollments()
+        : Promise.resolve<Record<string, ProgramEnrollment>>({}),
     ]);
     const nextSettings = mergeSettingsForImport(
       existingSettings,
@@ -937,6 +1045,11 @@ class LocalStore {
       mode === 'merge'
         ? [...existingResistance, ...backup.resistanceSamples]
         : backup.resistanceSamples
+    );
+    const nextEnrollments = mergeProgramEnrollmentsForImport(
+      existingEnrollments,
+      backup.programEnrollments,
+      mode
     );
     const db = await this.open();
 
@@ -965,8 +1078,11 @@ class LocalStore {
         metaStore.delete(IDBKeyRange.bound(RIDE_SUMMARY_PREFIX, `${RIDE_SUMMARY_PREFIX}\uffff`));
         metaStore.delete(IDBKeyRange.bound('prs:', 'prs:\uffff'));
       }
-      // Replace resistance store with deduplicated, MAX_RESISTANCE_SAMPLES-capped list in both modes
+      // Replace resistance store and program enrollments with the computed next state
       resStore.clear();
+      metaStore.delete(
+        IDBKeyRange.bound(PROGRAM_ENROLLMENT_PREFIX, `${PROGRAM_ENROLLMENT_PREFIX}\uffff`)
+      );
 
       for (const p of backup.profiles) {
         if (p && typeof p.id === 'string') profilesStore.put(p);
@@ -987,6 +1103,12 @@ class LocalStore {
       for (const s of nextResistance) {
         resStore.add(s);
       }
+      for (const [profileId, enrollment] of Object.entries(nextEnrollments)) {
+        metaStore.put({
+          key: PROGRAM_ENROLLMENT_PREFIX + profileId,
+          value: enrollment,
+        });
+      }
       metaStore.put({ key: 'settings', value: nextSettings });
 
       tx.oncomplete = () => resolve();
@@ -1006,6 +1128,7 @@ class LocalStore {
       rides: backup.rides.length,
       workouts: backup.workouts.length,
       resistanceSamples: nextResistance.length,
+      programEnrollments: Object.keys(nextEnrollments).length,
     };
   }
 }
