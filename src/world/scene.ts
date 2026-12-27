@@ -644,24 +644,7 @@ export class HomeRoadsWorldRenderer {
 
     if (g.satelliteDataUrl) {
       this.hasSatelliteTerrain = true;
-      const loader = new THREE.TextureLoader();
-      const satTex = loader.load(g.satelliteDataUrl);
-      satTex.colorSpace = THREE.SRGBColorSpace;
-      satTex.anisotropy = 16;
-      satTex.minFilter = THREE.LinearMipmapLinearFilter;
-
-      const microBump = this.roadNormalTex.clone();
-      microBump.needsUpdate = true;
-      microBump.repeat.set(160, 160);
-
-      const mat = new THREE.MeshStandardMaterial({
-        map: satTex,
-        normalMap: microBump,
-        normalScale: new THREE.Vector2(0.28, 0.28),
-        color: new THREE.Color(0xffffff),
-        roughness: 0.9,
-        metalness: 0.02,
-      });
+      const mat = this.satelliteMaterial(new THREE.TextureLoader().load(g.satelliteDataUrl));
       const mesh = new THREE.Mesh(geom, mat);
       mesh.receiveShadow = true;
       this.terrainMesh = mesh;
@@ -681,6 +664,41 @@ export class HomeRoadsWorldRenderer {
       this.worldGroup.add(mesh);
       this.recolorTerrain();
     }
+  }
+
+  private satelliteMaterial(satTex: THREE.Texture): THREE.MeshStandardMaterial {
+    satTex.colorSpace = THREE.SRGBColorSpace;
+    satTex.anisotropy = 16;
+    satTex.minFilter = THREE.LinearMipmapLinearFilter;
+
+    const microBump = this.roadNormalTex.clone();
+    microBump.needsUpdate = true;
+    microBump.repeat.set(160, 160);
+
+    return new THREE.MeshStandardMaterial({
+      map: satTex,
+      normalMap: microBump,
+      normalScale: new THREE.Vector2(0.28, 0.28),
+      color: new THREE.Color(0xffffff),
+      roughness: 0.9,
+      metalness: 0.02,
+    });
+  }
+
+  /** Drapes the photo over a world opened before it arrived. Only colors change, never heights. */
+  public async addLatePhoto(bake: WorldBake, url: string): Promise<void> {
+    const img = new Image();
+    img.src = url;
+    await img.decode(); // decoded first, so the ground never turns black while it loads
+    const mesh = this.terrainMesh;
+    if (this.currentBake !== bake || !mesh || this.hasSatelliteTerrain) return;
+    const satTex = new THREE.Texture(img);
+    satTex.needsUpdate = true;
+    (mesh.material as THREE.Material).dispose();
+    mesh.material = this.satelliteMaterial(satTex);
+    this.hasSatelliteTerrain = true;
+    this.recolorTerrain();
+    this.pacer.wake();
   }
 
   private recolorTerrain(): void {
