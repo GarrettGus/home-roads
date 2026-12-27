@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeChildren } from './batch';
 
 type V3 = [number, number, number];
 
@@ -162,6 +163,9 @@ export class CinematicRider {
     }
     this.group.traverse((o) => { if ((o as THREE.Mesh).isMesh) o.castShadow = o.receiveShadow = true; });
     lamp.castShadow = false;
+    // Some 80 parts become a handful per joint.
+    for (const o of [...this.wheels, this.crank, u, ...this.legs.map((l) => l.shoe)]) mergeChildren(o);
+    mergeChildren(this.group, this.legs.flatMap((l) => [l.thigh, l.shin]));
     this.pose(0, 0);
   }
 

@@ -188,7 +188,7 @@ export class Meadow {
     fill(slot.flowers, true);
   }
 
-  /** @param budget cells planted per frame, so riding never hitches. */
+  /** @param budget cells planted per frame when much is missing; by default few enough that riding never hitches. */
   update(focus: THREE.Vector3, budget = 6): void {
     const cx = Math.floor(focus.x / CELL), cz = Math.floor(focus.z / CELL), r = Math.ceil(REACH / CELL);
     for (const [key, slot] of this.live) {
@@ -205,7 +205,9 @@ export class Meadow {
       if (d <= r + 0.5 && !this.live.has(`${cx + dx}:${cz + dz}`)) want.push([d, cx + dx, cz + dz]);
     }
     want.sort((a, b) => a[0] - b[0]);
-    for (const [, x, z] of want.slice(0, budget)) {
+    // On the move only the far edge is missing, where grass is still tiny: one cell at a time.
+    const now = want.length < 14 ? 1 : budget;
+    for (const [, x, z] of want.slice(0, now)) {
       const slot = this.free.pop();
       if (!slot) break;
       this.plant(slot, x, z);
