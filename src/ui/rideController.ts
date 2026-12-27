@@ -31,9 +31,29 @@ import { getHrZone, getPowerZone, suggestFtpFromTest } from '../engine/zones';
 import { LearnedResistanceMap } from '../engine/resistanceMap';
 import {
   computeBestDurationOutputsKj,
+  computeLivePrPaceDelta,
+  computeLiveSessionAverages,
+  computeNormalizedPower,
+  computeIntensityFactor,
   computeRideAscentM,
   computeTotalOutputKjFromSamples,
+  computeTss,
+  computeWorkoutAdherencePct,
+  isPowerInStepTarget,
+  StandardPrMinutes,
 } from '../engine/analytics';
+import {
+  adjustWorkoutBiasPct,
+  clampWorkoutBiasPct,
+  computeWorkoutStepJumpOffset,
+  formatUpNextStepPreview,
+  getEffectiveStepTargetWatts,
+  getStackedClassNames,
+  getWorkoutStepAtElapsed,
+  WORKOUT_BIAS_MAX_PCT,
+  WORKOUT_BIAS_MIN_PCT,
+  WORKOUT_BIAS_STEP_PCT,
+} from '../engine/workoutSteps';
 import {
   AudioCueTracker,
   DEFAULT_AUDIO_SETTINGS,
@@ -79,6 +99,13 @@ interface FullscreenDocumentLike extends Document {
   webkitExitFullscreen?: () => Promise<void> | void;
 }
 
+export interface PrPaceReference {
+  minutes: StandardPrMinutes;
+  outputKj: number;
+  /** Optional second-by-second cumulative kJ curve from the PR ride's best window. */
+  cumulativeKj?: number[] | null;
+}
+
 export interface RideLaunchOptions {
   profile: Profile;
   route: Route;
@@ -94,6 +121,8 @@ export interface RideLaunchOptions {
   targetDurationSec?: number | null;
   /** Launch directly in Entertainment / HUD-Only mode (no WebGL render loop). */
   hudOnlyMode?: boolean;
+  /** Optional existing standard-duration PR reference for Live PR Pacemaker (±kJ). */
+  prPace?: PrPaceReference | null;
 }
 
 export interface RideFinishResult {
@@ -132,8 +161,26 @@ export class RideController {
   private loopRoute = false;
   private targetDurationSec: number | null = null;
   private hudOnlyMode = false;
+  private hudScenicMode = false;
+  private hudCollapsedPanels = new Set<string>();
   private currentLap = 1;
   private firstLapDurationSec: number | null = null;
+
+  // Priority #2: Workout ergonomics (Step skip offset, intensity bias, adherence, stacked class transitions)
+  private workoutOffsetSec = 0;
+  private workoutBiasPct = 100;
+  private workoutInZoneSec = 0;
+  private workoutTargetSec = 0;
+  private lastActiveClassTitle: string | null = null;
+  private classTransitionBanner: { title: string; untilElapsedSec: number } | null = null;
+
+  // Priority #3: Live session averages & PR pacemaker
+  private sumPowerW = 0;
+  private sumCadenceRpm = 0;
+  private sumResistancePct = 0;
+  private resistanceSampleCount = 0;
+  private prPace: PrPaceReference | null = null;
+  private hudDelegationWired = false;
 
   private physicsState: PhysicsState = { speedMps: 0, distanceM: 0, paused: true };
   private rideStartIso = '';
@@ -200,6 +247,7 @@ export class RideController {
     `;
     this.canvasHostEl = this.stageEl.querySelector('#ride-canvas-host')!;
     this.hudEl = this.stageEl.querySelector('#ride-hud-layer')!;
+    this.wireHudDelegation();
 
     this.keyHandler = (e: KeyboardEvent) => this.handleKeyDown(e);
     this.visibilityHandler = () => {
@@ -388,6 +436,13 @@ export class RideController {
         : null;
     this.hudOnlyMode =
       opts.hudOnlyMode !== undefined ? opts.hudOnlyMode : Boolean(this.settings.hudOnlyMode);
+    this.hudScenicMode = Boolean(this.settings.hudScenicMode);
+    this.hudCollapsedPanels = new Set(
+      Array.isArray(this.settings.hudCollapsedPanels) ? this.settings.hudCollapsedPanels : []
+    );
+    this.prPace = opts.prPace ?? null;
+    this.lastActiveClassTitle = null;
+    this.classTransitionBanner = null;
 
     if (opts.resumeCheckpoint) {
       this.rideStartIso = opts.resumeCheckpoint.startTime;
@@ -405,6 +460,14 @@ export class RideController {
           : this.route.lengthM > 0 && this.physicsState.distanceM >= this.route.lengthM
           ? (this.samples.find((s) => s.distanceM >= this.route.lengthM)?.t ?? null)
           : null;
+      this.workoutOffsetSec =
+        typeof opts.resumeCheckpoint.workoutOffsetSec === 'number'
+          ? opts.resumeCheckpoint.workoutOffsetSec
+          : 0;
+      this.workoutBiasPct =
+        typeof opts.resumeCheckpoint.workoutBiasPct === 'number'
+          ? clampWorkoutBiasPct(opts.resumeCheckpoint.workoutBiasPct)
+          : 100;
     } else {
       this.rideStartIso = new Date().toISOString();
       this.elapsedActiveSec = 0;
@@ -412,6 +475,8 @@ export class RideController {
       this.physicsState = { speedMps: 0, distanceM: 0, paused: true };
       this.totalOutputKj = 0;
       this.firstLapDurationSec = null;
+      this.workoutOffsetSec = 0;
+      this.workoutBiasPct = 100;
     }
 
     this.currentLap = resolveRouteDistance(this.physicsState.distanceM, this.route.lengthM, this.loopRoute).lap;
@@ -421,23 +486,50 @@ export class RideController {
     this.powerZoneSeconds = {};
     this.ftpTestPowerSamples = [];
     this.recentPowerPoints = [];
+    this.workoutInZoneSec = 0;
+    this.workoutTargetSec = 0;
+    this.sumPowerW = 0;
+    this.sumCadenceRpm = 0;
+    this.sumResistancePct = 0;
+    this.resistanceSampleCount = 0;
 
-    // A resumed ride keeps the zone time, 2-min power sparkline, and FTP-test watts it had before reload.
+    // A resumed ride keeps the zone time, session averages, adherence, 2-min power sparkline, and FTP-test watts it had before reload.
     const tailMinT = Math.max(0, this.elapsedActiveSec - 125);
     for (const s of this.samples) {
+      this.sumPowerW += s.power;
+      this.sumCadenceRpm += s.cadence;
+      if (s.resistance != null) {
+        this.sumResistancePct += s.resistance;
+        this.resistanceSampleCount++;
+      }
       const hrz = getHrZone(s.hr, this.profile.lthrBpm);
       if (hrz) this.hrZoneSeconds[hrz.zone] = (this.hrZoneSeconds[hrz.zone] || 0) + 1;
       const pwz = getPowerZone(s.power, this.profile.ftpW, this.profile.powerZones);
       this.powerZoneSeconds[pwz.zone] = (this.powerZoneSeconds[pwz.zone] || 0) + 1;
-      const wk = this.getWorkoutStepAt(s.t);
-      if (wk?.step.isFtpTestBlock) {
+      const wkStep =
+        typeof s.workoutStepIdx === 'number' && this.workout.steps[s.workoutStepIdx]
+          ? this.workout.steps[s.workoutStepIdx]
+          : this.getWorkoutStepAt(s.t)?.step ?? null;
+      const targetW =
+        typeof s.workoutTargetW === 'number' && s.workoutTargetW > 0
+          ? s.workoutTargetW
+          : wkStep
+          ? getEffectiveStepTargetWatts(wkStep, this.profile.ftpW, this.workoutBiasPct)
+          : null;
+      if (wkStep?.isFtpTestBlock) {
         this.ftpTestPowerSamples.push(s.power);
+      }
+      if (wkStep && targetW != null) {
+        this.workoutTargetSec++;
+        if (isPowerInStepTarget(s.power, targetW, this.profile.ftpW, this.profile.powerZones)) {
+          this.workoutInZoneSec++;
+        }
       }
       if (s.t >= tailMinT) {
         this.recentPowerPoints.push({
           t: s.t,
           power: s.power,
-          targetW: wk ? Math.round(this.profile.ftpW * wk.step.targetFtpPct) : null,
+          targetW,
         });
       }
     }
@@ -458,9 +550,11 @@ export class RideController {
 
     if (this.hudOnlyMode) {
       this.stageEl.classList.add('hud-only-mode');
+      this.stageEl.classList.remove('hud-scenic-mode');
       this.canvasHostEl.style.display = 'none';
     } else {
       this.stageEl.classList.remove('hud-only-mode');
+      this.stageEl.classList.toggle('hud-scenic-mode', !this.profile.kidMode && this.hudScenicMode);
       this.canvasHostEl.style.display = '';
       this.ensureWorldLoadedInRenderer();
     }
@@ -538,9 +632,90 @@ export class RideController {
       this.updateAudioSettings({ muted: !this.audioSettings.muted });
     } else if (e.key.toLowerCase() === 'h') {
       this.toggleHudOnlyMode();
+    } else if (e.key.toLowerCase() === 's') {
+      if (!this.hudOnlyMode && !this.profile.kidMode) {
+        this.toggleScenicHud();
+      }
+    } else if (e.key === '[' && this.workout.steps.length > 0 && !this.profile.kidMode) {
+      this.adjustWorkoutBias(-WORKOUT_BIAS_STEP_PCT);
+    } else if (e.key === ']' && this.workout.steps.length > 0 && !this.profile.kidMode) {
+      this.adjustWorkoutBias(WORKOUT_BIAS_STEP_PCT);
     } else if (e.key.toLowerCase() === 'f') {
       void this.toggleFullscreen();
     }
+  }
+
+  public skipWorkoutStep(direction: 'prev' | 'next'): boolean {
+    if (!this.workout || this.workout.steps.length === 0) return false;
+    const prevActive = this.getCurrentWorkoutStep();
+    const jump = computeWorkoutStepJumpOffset(
+      this.workout.steps,
+      this.elapsedActiveSec,
+      this.workoutOffsetSec ?? 0,
+      direction
+    );
+    if (!jump) return false;
+    this.workoutOffsetSec = jump.offsetSec;
+    this.audioTracker?.notifyStepJump(prevActive?.stepIdx === jump.targetStepIdx);
+    this.powerSparkKey = '';
+    this.hudRenderAccum = 1;
+    return true;
+  }
+
+  public adjustWorkoutBias(deltaPct: number): number {
+    const next = adjustWorkoutBiasPct(this.workoutBiasPct ?? 100, deltaPct);
+    if (next === this.workoutBiasPct) return next;
+    this.workoutBiasPct = next;
+    const wk = this.getCurrentWorkoutStep();
+    if (wk && this.recentPowerPoints && this.recentPowerPoints.length > 0) {
+      this.recentPowerPoints[this.recentPowerPoints.length - 1].targetW = getEffectiveStepTargetWatts(
+        wk.step,
+        this.profile.ftpW,
+        this.workoutBiasPct
+      );
+    }
+    this.powerSparkKey = '';
+    this.hudRenderAccum = 1;
+    return this.workoutBiasPct;
+  }
+
+  public resetWorkoutBias(): number {
+    return this.adjustWorkoutBias(100 - (this.workoutBiasPct ?? 100));
+  }
+
+  public toggleScenicHud(): void {
+    if (this.hudOnlyMode || this.profile?.kidMode) return;
+    this.hudScenicMode = !this.hudScenicMode;
+    this.settings.hudScenicMode = this.hudScenicMode;
+    this.stageEl.classList.toggle('hud-scenic-mode', this.hudScenicMode);
+    const btn = this.hudEl.querySelector('#hud-scenic-btn');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(this.hudScenicMode));
+      btn.classList.toggle('btn-sage', this.hudScenicMode);
+      btn.textContent = this.hudScenicMode ? '👁 Full HUD' : '🌿 Scenic';
+    }
+    this.onSettingsChangedCb?.(this.settings);
+  }
+
+  public toggleHudPanel(panelId: string): void {
+    if (!panelId) return;
+    if (!this.hudCollapsedPanels) this.hudCollapsedPanels = new Set();
+    if (this.hudCollapsedPanels.has(panelId)) {
+      this.hudCollapsedPanels.delete(panelId);
+    } else {
+      this.hudCollapsedPanels.add(panelId);
+    }
+    const isCollapsed = this.hudCollapsedPanels.has(panelId);
+    const panel = this.hudEl.querySelector(`[data-hud-panel="${panelId}"]`);
+    if (panel) {
+      panel.classList.toggle('collapsed', isCollapsed);
+      const toggleBtn = panel.querySelector(`[data-toggle-panel="${panelId}"]`);
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', String(!isCollapsed));
+      }
+    }
+    this.settings.hudCollapsedPanels = [...this.hudCollapsedPanels];
+    this.onSettingsChangedCb?.(this.settings);
   }
 
   private toggleManualPause(): void {
@@ -566,9 +741,11 @@ export class RideController {
 
     if (this.hudOnlyMode) {
       this.stageEl.classList.add('hud-only-mode');
+      this.stageEl.classList.remove('hud-scenic-mode');
       this.canvasHostEl.style.display = 'none';
     } else {
       this.stageEl.classList.remove('hud-only-mode');
+      this.stageEl.classList.toggle('hud-scenic-mode', !this.profile.kidMode && this.hudScenicMode);
       this.canvasHostEl.style.display = '';
       this.ensureWorldLoadedInRenderer();
     }
@@ -658,30 +835,26 @@ export class RideController {
     return this.targetDurationSec;
   }
 
-  private getCurrentWorkoutStep() {
-    return this.getWorkoutStepAt(this.elapsedActiveSec);
+  private getWorkoutElapsedSec(): number {
+    return Math.max(0, this.elapsedActiveSec + (this.workoutOffsetSec ?? 0));
   }
 
-  private getWorkoutStepAt(elapsedSec: number): {
-    step: Workout['steps'][number];
-    stepIdx: number;
-    remainingSec: number;
-    totalSec: number;
-  } | null {
+  private getCurrentWorkoutStep() {
+    return this.getWorkoutStepAt(this.getWorkoutElapsedSec());
+  }
+
+  private getWorkoutStepAt(workoutElapsedSec: number) {
     if (!this.workout || this.workout.steps.length === 0) return null;
-    let accum = 0;
-    const totalSec = this.getWorkoutTotalSec();
-    for (let i = 0; i < this.workout.steps.length; i++) {
-      const st = this.workout.steps[i];
-      if (elapsedSec < accum + st.durationSec) {
-        return {
-          step: st,
-          stepIdx: i,
-          remainingSec: Math.ceil(accum + st.durationSec - elapsedSec),
-          totalSec,
-        };
-      }
-      accum += st.durationSec;
+    return getWorkoutStepAtElapsed(this.workout.steps, workoutElapsedSec);
+  }
+
+  private getTargetRemainingSec(): number | null {
+    const wkTotal = this.getWorkoutTotalSec();
+    if (wkTotal > 0) {
+      return Math.max(0, wkTotal - this.getWorkoutElapsedSec());
+    }
+    if (this.targetDurationSec != null && this.targetDurationSec > 0) {
+      return Math.max(0, this.targetDurationSec - this.elapsedActiveSec);
     }
     return null;
   }
@@ -746,6 +919,14 @@ export class RideController {
         const sampleRoutePos = resolveRouteDistance(this.physicsState.distanceM, this.route.lengthM, loopRoute);
         const samplePos = sampleRouteAtDistance(this.route, sampleRoutePos.routeDistM);
         const sampleT = Math.floor(this.elapsedActiveSec - this.sampleAccumSec);
+        const wkAtSample = this.getWorkoutStepAt(
+          Math.max(0, sampleT + (this.workoutOffsetSec ?? 0))
+        );
+        const biasPct = this.workoutBiasPct ?? 100;
+        const sampleTargetW = wkAtSample
+          ? getEffectiveStepTargetWatts(wkAtSample.step, this.profile.ftpW, biasPct)
+          : null;
+
         const rec: RideSample = {
           t: sampleT,
           power: Math.round(powerW),
@@ -758,16 +939,32 @@ export class RideController {
           lon: samplePos.lon,
           elevationM: Number(samplePos.ele.toFixed(1)),
           gradePct: Number((samplePos.grade * 100).toFixed(2)),
+          ...(wkAtSample ? { workoutStepIdx: wkAtSample.stepIdx, workoutTargetW: sampleTargetW! } : {}),
         };
         this.samples.push(rec);
 
+        // Incremental session average accumulators
+        this.sumPowerW = (this.sumPowerW ?? 0) + rec.power;
+        this.sumCadenceRpm = (this.sumCadenceRpm ?? 0) + rec.cadence;
+        if (rec.resistance != null) {
+          this.sumResistancePct = (this.sumResistancePct ?? 0) + rec.resistance;
+          this.resistanceSampleCount = (this.resistanceSampleCount ?? 0) + 1;
+        }
+
+        // Structured workout time-in-target-zone adherence tracking
+        if (wkAtSample && sampleTargetW != null) {
+          this.workoutTargetSec = (this.workoutTargetSec ?? 0) + 1;
+          if (isPowerInStepTarget(rec.power, sampleTargetW, this.profile.ftpW, this.profile.powerZones)) {
+            this.workoutInZoneSec = (this.workoutInZoneSec ?? 0) + 1;
+          }
+        }
+
         // Keep 2-minute live power/target sparkline buffer
-        const wkAtSample = this.getWorkoutStepAt(rec.t);
         if (this.recentPowerPoints) {
           this.recentPowerPoints.push({
             t: rec.t,
             power: rec.power,
-            targetW: wkAtSample ? Math.round(this.profile.ftpW * wkAtSample.step.targetFtpPct) : null,
+            targetW: sampleTargetW,
           });
           const cutoffT = rec.t - 125;
           while (this.recentPowerPoints.length > 0 && this.recentPowerPoints[0].t < cutoffT) {
@@ -810,10 +1007,22 @@ export class RideController {
     // Offline audio cues (countdown, transitions, voice, optional out-of-zone nudge)
     if (!this.profile.kidMode && this.audioTracker && this.audioEngine && this.audioSettings) {
       const wkNow = this.getCurrentWorkoutStep();
-      const targetDur = this.getTargetDurationSec();
-      const targetRemainingSec =
-        targetDur != null ? Math.max(0, targetDur - this.elapsedActiveSec) : null;
-      const targetFinished = targetDur != null && this.elapsedActiveSec >= targetDur;
+      const targetRemainingSec = this.getTargetRemainingSec();
+      const targetFinished = targetRemainingSec != null && targetRemainingSec <= 0;
+
+      // Detect visual class transition inside a stacked workout
+      if (wkNow?.step.classTitle) {
+        if (
+          this.lastActiveClassTitle != null &&
+          wkNow.step.classTitle !== this.lastActiveClassTitle
+        ) {
+          this.classTransitionBanner = {
+            title: wkNow.step.classTitle,
+            untilElapsedSec: this.elapsedActiveSec + 8,
+          };
+        }
+        this.lastActiveClassTitle = wkNow.step.classTitle;
+      }
 
       this.audioTracker.tick(
         {
@@ -827,6 +1036,7 @@ export class RideController {
           targetRemainingSec,
           targetFinished,
           isStructuredWorkout: this.workout.steps.length > 0,
+          biasPct: this.workoutBiasPct ?? 100,
         },
         this.audioSettings,
         this.audioEngine
@@ -889,6 +1099,15 @@ export class RideController {
 
     const totalOutputKj = Number(this.totalOutputKj.toFixed(1));
     const bestDurationKj = computeBestDurationOutputsKj(samples);
+    const normalizedPowerW =
+      samples.length >= 30 ? computeNormalizedPower(samples) : avgPowerW;
+    const intensityFactor = computeIntensityFactor(normalizedPowerW, this.profile.ftpW);
+    const tss = computeTss(durationSec, normalizedPowerW, intensityFactor, this.profile.ftpW);
+    const workoutAdherencePct = computeWorkoutAdherencePct(
+      this.workoutInZoneSec ?? 0,
+      this.workoutTargetSec ?? 0
+    );
+    const stackedWorkoutNames = getStackedClassNames(this.workout.steps);
 
     const ride: Ride = {
       id: `ride-${Date.now()}`,
@@ -912,9 +1131,24 @@ export class RideController {
       hrZoneSeconds: this.hrZoneSeconds,
       powerZoneSeconds: this.powerZoneSeconds,
       totalOutputKj,
+      ftpW: this.profile.ftpW,
+      normalizedPowerW,
+      tss,
       ...(Object.keys(bestDurationKj).length > 0 ? { bestDurationKj } : {}),
       ...(this.loopRoute ? { loopRoute: true } : {}),
       ...(this.firstLapDurationSec != null ? { firstLapDurationSec: this.firstLapDurationSec } : {}),
+      ...(this.workout.steps.length > 0 ? { workoutSteps: this.workout.steps.map((s) => ({ ...s })) } : {}),
+      ...(workoutAdherencePct != null
+        ? {
+            workoutAdherencePct,
+            workoutInZoneSec: this.workoutInZoneSec,
+            workoutTargetSec: this.workoutTargetSec,
+          }
+        : {}),
+      ...(this.workout.steps.length > 0 && (this.workoutBiasPct ?? 100) !== 100
+        ? { workoutBiasPct: this.workoutBiasPct }
+        : {}),
+      ...(stackedWorkoutNames.length > 1 ? { stackedWorkoutNames } : {}),
     };
 
     // The learned table is a nice-to-have; never let it block saving the ride.
@@ -985,11 +1219,12 @@ export class RideController {
       }
       document.body.style.overflow = '';
     }
-    this.stageEl.classList.remove('active', 'hud-only-mode');
+    this.stageEl.classList.remove('active', 'hud-only-mode', 'hud-scenic-mode');
     this.canvasHostEl.style.display = '';
   }
 
   private buildCheckpoint(): ActiveRideCheckpoint {
+    const stackedNames = getStackedClassNames(this.workout.steps);
     return {
       profileId: this.profile.id,
       routeId: this.route.id,
@@ -1002,6 +1237,15 @@ export class RideController {
       targetDurationSec: this.targetDurationSec,
       loopRoute: this.loopRoute,
       firstLapDurationSec: this.firstLapDurationSec,
+      ...(this.workoutOffsetSec ? { workoutOffsetSec: this.workoutOffsetSec } : {}),
+      ...((this.workoutBiasPct ?? 100) !== 100 ? { workoutBiasPct: this.workoutBiasPct } : {}),
+      ...(this.workout.steps.length > 0
+        ? {
+            workoutName: this.workout.name,
+            workoutSteps: this.workout.steps.map((s) => ({ ...s })),
+          }
+        : {}),
+      ...(stackedNames.length > 1 ? { stackedWorkoutNames: stackedNames } : {}),
     };
   }
 
@@ -1219,6 +1463,7 @@ export class RideController {
               <span class="badge badge-sky">📺 Entertainment / HUD-Only</span>
               <strong style="font-size:16px;">${escapeHtml(this.route.name)}</strong>
               <span class="badge badge-accent" id="hud-lap-badge" style="display:${this.currentLap > 1 ? 'inline-flex' : 'none'};">Lap ${this.currentLap}</span>
+              <span class="hud-pr-pace-pill" id="hud-pr-pacemaker" style="display:none;"></span>
               <span class="muted" id="hud-ghost-status"></span>
             </div>
             <div class="btn-row hud-controls-row">
@@ -1237,22 +1482,22 @@ export class RideController {
             <div class="hud-only-tile">
               <div class="hud-only-tile-lbl">Output Power <span id="hud-pzone"></span></div>
               <div class="hud-only-tile-val" id="hud-watts" style="color:var(--accent);">0</div>
-              <div class="hud-only-tile-unit">Watts</div>
+              <div class="hud-only-tile-unit">Watts · <span class="hud-avg-readout mono" id="hud-avg-watts">avg —</span></div>
             </div>
             <div class="hud-only-tile">
               <div class="hud-only-tile-lbl">Cadence</div>
               <div class="hud-only-tile-val" id="hud-cadence">0</div>
-              <div class="hud-only-tile-unit">RPM</div>
+              <div class="hud-only-tile-unit">RPM · <span class="hud-avg-readout mono" id="hud-avg-cadence">avg —</span></div>
             </div>
             <div class="hud-only-tile">
               <div class="hud-only-tile-lbl">Resistance</div>
               <div class="hud-only-tile-val" id="hud-resistance">--</div>
-              <div class="hud-only-tile-unit">%</div>
+              <div class="hud-only-tile-unit">% · <span class="hud-avg-readout mono" id="hud-avg-resistance">avg —</span></div>
             </div>
             <div class="hud-only-tile">
               <div class="hud-only-tile-lbl">Total Output</div>
               <div class="hud-only-tile-val" id="hud-kj" style="color:var(--sky);">0</div>
-              <div class="hud-only-tile-unit">kJ</div>
+              <div class="hud-only-tile-unit">kJ${hasTimer ? ` · <span class="hud-avg-readout mono" id="hud-proj-kj"></span>` : ''}</div>
             </div>
             <div class="hud-only-tile">
               <div class="hud-only-tile-lbl">Heart Rate <span id="hud-hzone"></span></div>
@@ -1309,103 +1554,154 @@ export class RideController {
         </div>
       `;
     } else {
-      // Standard 3D World Adult HUD
+      // Standard 3D World Adult HUD with collapsible panels, Scenic mode, Live Averages, and PR Pacemaker
+      const isCollapsed = (id: string) => (this.hudCollapsedPanels?.has(id) ? 'collapsed' : '');
+      const expandedAttr = (id: string) => String(!this.hudCollapsedPanels?.has(id));
       this.hudEl.innerHTML = `
+        <div class="hud-scenic-bar">
+          <div class="hud-panel hud-scenic-pill">
+            <span class="mono" style="color:var(--accent);font-weight:800;"><span id="hud-scenic-watts">0</span> W</span>
+            <span class="muted">·</span>
+            <span class="mono"><span id="hud-scenic-cadence">0</span> rpm</span>
+            <span class="muted">·</span>
+            <span class="mono" id="hud-scenic-time">00:00</span>
+            <span class="muted">·</span>
+            <span class="mono"><span id="hud-scenic-dist">0.00</span> ${distUnit(this.profile.units)}</span>
+            <button class="btn btn-sm btn-primary hud-touch-btn" id="hud-scenic-restore-btn" style="min-height:38px;padding:6px 12px;">👁 Show HUD</button>
+          </div>
+        </div>
+
         <div class="hud-top">
-          <div class="hud-panel hud-metrics-strip">
-            <div class="hud-metric">
-              <span class="hud-metric-val" id="hud-watts" style="color:var(--accent);">0</span>
-              <span class="hud-metric-lbl">Watts <span id="hud-pzone"></span></span>
+          <div class="hud-metrics-col">
+            <div class="hud-panel hud-metrics-strip">
+              <div class="hud-metric">
+                <span class="hud-metric-val" id="hud-watts" style="color:var(--accent);">0</span>
+                <span class="hud-metric-lbl">Watts <span id="hud-pzone"></span></span>
+                <span class="hud-metric-avg mono" id="hud-avg-watts">avg —</span>
+              </div>
+              <div class="hud-metric">
+                <span class="hud-metric-val" id="hud-cadence">0</span>
+                <span class="hud-metric-lbl">RPM</span>
+                <span class="hud-metric-avg mono" id="hud-avg-cadence">avg —</span>
+              </div>
+              <div class="hud-metric">
+                <span class="hud-metric-val" id="hud-resistance">--</span>
+                <span class="hud-metric-lbl">Res %</span>
+                <span class="hud-metric-avg mono" id="hud-avg-resistance">avg —</span>
+              </div>
+              <div class="hud-metric">
+                <span class="hud-metric-val" id="hud-kj" style="color:var(--sky);">0</span>
+                <span class="hud-metric-lbl">Output kJ</span>
+                <span class="hud-metric-avg mono" id="hud-proj-kj">${hasTimer ? 'proj —' : ''}</span>
+              </div>
+              <div class="hud-metric">
+                <span class="hud-metric-val" id="hud-hr">--</span>
+                <span class="hud-metric-lbl">BPM <span id="hud-hzone"></span></span>
+              </div>
+              <div class="hud-metric">
+                <span class="hud-metric-val" id="hud-speed">0.0</span>
+                <span class="hud-metric-lbl">${speedUnit(this.profile.units)}</span>
+              </div>
+              <div class="hud-metric">
+                <span class="hud-metric-val" id="hud-grade">0.0%</span>
+                <span class="hud-metric-lbl">Grade</span>
+              </div>
+              ${
+                hasTimer
+                  ? `<div class="hud-metric">
+                       <span class="hud-metric-val" id="hud-remaining" style="color:var(--sage);">00:00</span>
+                       <span class="hud-metric-lbl">Remaining</span>
+                     </div>`
+                  : ''
+              }
             </div>
-            <div class="hud-metric">
-              <span class="hud-metric-val" id="hud-cadence">0</span>
-              <span class="hud-metric-lbl">RPM</span>
-            </div>
-            <div class="hud-metric">
-              <span class="hud-metric-val" id="hud-resistance">--</span>
-              <span class="hud-metric-lbl">Res %</span>
-            </div>
-            <div class="hud-metric">
-              <span class="hud-metric-val" id="hud-kj" style="color:var(--sky);">0</span>
-              <span class="hud-metric-lbl">Output kJ</span>
-            </div>
-            <div class="hud-metric">
-              <span class="hud-metric-val" id="hud-hr">--</span>
-              <span class="hud-metric-lbl">BPM <span id="hud-hzone"></span></span>
-            </div>
-            <div class="hud-metric">
-              <span class="hud-metric-val" id="hud-speed">0.0</span>
-              <span class="hud-metric-lbl">${speedUnit(this.profile.units)}</span>
-            </div>
-            <div class="hud-metric">
-              <span class="hud-metric-val" id="hud-grade">0.0%</span>
-              <span class="hud-metric-lbl">Grade</span>
-            </div>
-            ${
-              hasTimer
-                ? `<div class="hud-metric">
-                     <span class="hud-metric-val" id="hud-remaining" style="color:var(--sage);">00:00</span>
-                     <span class="hud-metric-lbl">Remaining</span>
-                   </div>`
-                : ''
-            }
+            <div class="hud-pr-pace-pill" id="hud-pr-pacemaker" style="display:none;"></div>
           </div>
 
-          <div class="hud-panel hud-cue-card hold" id="hud-cue-card">
-            <div class="hud-cue-headline" id="hud-cue-headline">Hold steady cadence</div>
-            <div class="hud-cue-band" id="hud-cue-band">Target: 140–170 W</div>
-            <div class="hud-cue-learned" id="hud-cue-learned">Logging resistance + cadence to learn your Peloton table…</div>
+          <div class="hud-panel hud-cue-card hold hud-collapsible ${isCollapsed('cue')}" id="hud-cue-card" data-hud-panel="cue">
+            <button type="button" class="hud-panel-toggle" data-toggle-panel="cue" aria-expanded="${expandedAttr('cue')}" title="Tap to collapse or expand shift cue">
+              <span>Shift Cue</span>
+              <span class="hud-panel-chevron">▾</span>
+            </button>
+            <div class="hud-panel-body">
+              <div class="hud-cue-headline" id="hud-cue-headline">Hold steady cadence</div>
+              <div class="hud-cue-band" id="hud-cue-band">Target: 140–170 W</div>
+              <div class="hud-cue-learned" id="hud-cue-learned">Logging resistance + cadence to learn your Peloton table…</div>
+            </div>
           </div>
 
-          <div class="hud-panel" style="display:flex;flex-direction:column;gap:8px;align-items:flex-end;">
-            <div class="btn-row">
-              <span class="mono" style="font-size:15px;font-weight:700;" id="hud-time">00:00</span>
-              <span class="muted">·</span>
-              <span class="mono" style="font-size:15px;font-weight:700;" id="hud-dist">0.00</span>
-              <span class="muted">${distUnit(this.profile.units)}</span>
-              <span class="badge badge-accent" id="hud-lap-badge" style="display:${this.currentLap > 1 ? 'inline-flex' : 'none'};">Lap ${this.currentLap}</span>
-              <span class="badge" id="hud-fps">60 fps</span>
+          <div class="hud-panel hud-collapsible ${isCollapsed('controls')}" data-hud-panel="controls" style="display:flex;flex-direction:column;gap:8px;align-items:flex-end;">
+            <div class="btn-row" style="width:100%;justify-content:space-between;">
+              <button type="button" class="hud-panel-toggle" data-toggle-panel="controls" aria-expanded="${expandedAttr('controls')}" title="Collapse or expand ride controls" style="width:auto;margin-bottom:0;">
+                <span>Controls</span>
+                <span class="hud-panel-chevron">▾</span>
+              </button>
+              <div class="btn-row" style="gap:6px;">
+                <span class="mono" style="font-size:15px;font-weight:700;" id="hud-time">00:00</span>
+                <span class="muted">·</span>
+                <span class="mono" style="font-size:15px;font-weight:700;" id="hud-dist">0.00</span>
+                <span class="muted">${distUnit(this.profile.units)}</span>
+                <span class="badge badge-accent" id="hud-lap-badge" style="display:${this.currentLap > 1 ? 'inline-flex' : 'none'};">Lap ${this.currentLap}</span>
+                <span class="badge" id="hud-fps">60 fps</span>
+              </div>
             </div>
-            <div class="btn-row hud-controls-row">
-              <button class="btn btn-sm hud-touch-btn" id="hud-cam-btn">Cam: ${this.settings.cameraMode}</button>
-              <button class="btn btn-sm hud-touch-btn" id="hud-weather-btn">${this.settings.weather}</button>
-              <button class="btn btn-sm hud-touch-btn" id="hud-timeofday-btn">${this.settings.timeOfDay}</button>
-              <button class="btn btn-sm hud-touch-btn ${this.loopRoute ? 'btn-sage' : ''}" id="hud-loop-btn" aria-pressed="${this.loopRoute}">Loop: ${this.loopRoute ? 'ON' : 'OFF'}</button>
-              <button class="btn btn-sm hud-touch-btn" id="hud-only-btn" title="Switch to Entertainment / HUD-Only mode (H)">📺 HUD-Only</button>
-              <button class="btn btn-sm hud-touch-btn ${this.isFullscreenActive() ? 'btn-sage' : ''}" id="hud-fullscreen-btn" aria-pressed="${this.isFullscreenActive()}" title="Toggle Fullscreen (F)">${this.isFullscreenActive() ? '⛶ Exit Full' : '⛶ Fullscreen'}</button>
-              <button class="btn btn-sm hud-touch-btn" id="hud-pause-btn">${this.manualPause ? 'Resume' : 'Pause'}</button>
-              <button class="btn btn-sm hud-touch-btn btn-danger" id="hud-finish-btn">Finish</button>
+            <div class="hud-panel-body" style="display:flex;flex-direction:column;gap:8px;align-items:flex-end;">
+              <div class="btn-row hud-controls-row">
+                <button class="btn btn-sm hud-touch-btn ${this.hudScenicMode ? 'btn-sage' : ''}" id="hud-scenic-btn" aria-pressed="${this.hudScenicMode}" title="Toggle minimalist Scenic HUD (S)">${this.hudScenicMode ? '👁 Full HUD' : '🌿 Scenic'}</button>
+                <button class="btn btn-sm hud-touch-btn" id="hud-cam-btn">Cam: ${this.settings.cameraMode}</button>
+                <button class="btn btn-sm hud-touch-btn" id="hud-weather-btn">${this.settings.weather}</button>
+                <button class="btn btn-sm hud-touch-btn" id="hud-timeofday-btn">${this.settings.timeOfDay}</button>
+                <button class="btn btn-sm hud-touch-btn ${this.loopRoute ? 'btn-sage' : ''}" id="hud-loop-btn" aria-pressed="${this.loopRoute}">Loop: ${this.loopRoute ? 'ON' : 'OFF'}</button>
+                <button class="btn btn-sm hud-touch-btn" id="hud-only-btn" title="Switch to Entertainment / HUD-Only mode (H)">📺 HUD-Only</button>
+                <button class="btn btn-sm hud-touch-btn ${this.isFullscreenActive() ? 'btn-sage' : ''}" id="hud-fullscreen-btn" aria-pressed="${this.isFullscreenActive()}" title="Toggle Fullscreen (F)">${this.isFullscreenActive() ? '⛶ Exit Full' : '⛶ Fullscreen'}</button>
+                <button class="btn btn-sm hud-touch-btn" id="hud-pause-btn">${this.manualPause ? 'Resume' : 'Pause'}</button>
+                <button class="btn btn-sm hud-touch-btn btn-danger" id="hud-finish-btn">Finish</button>
+              </div>
+              ${this.renderAudioControlsHtml()}
             </div>
-            ${this.renderAudioControlsHtml()}
           </div>
         </div>
 
         <div id="hud-banner-slot" style="display:flex;flex-direction:column;gap:8px;align-items:center;"></div>
 
         <div class="hud-bottom-stack">
-          <div class="hud-panel hud-pz-strip" id="hud-pz-bar-slot"></div>
+          <div class="hud-panel hud-pz-strip hud-collapsible ${isCollapsed('pz-bar')}" data-hud-panel="pz-bar">
+            <button type="button" class="hud-panel-toggle" data-toggle-panel="pz-bar" aria-expanded="${expandedAttr('pz-bar')}" title="Tap to collapse or expand Power Zone bar">
+              <span>Power Zones</span>
+              <span class="hud-panel-chevron">▾</span>
+            </button>
+            <div class="hud-panel-body" id="hud-pz-bar-slot"></div>
+          </div>
 
           <div class="hud-bottom">
-            <div class="hud-panel hud-elevation-card">
-              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:5px;">
+            <div class="hud-panel hud-elevation-card hud-collapsible ${isCollapsed('elevation')}" data-hud-panel="elevation">
+              <button type="button" class="hud-panel-toggle" data-toggle-panel="elevation" aria-expanded="${expandedAttr('elevation')}" title="Tap to collapse or expand elevation">
                 <strong>${escapeHtml(this.route.name)}</strong>
-                <span class="muted" id="hud-ghost-status"></span>
-              </div>
-              <div id="hud-spark-slot"></div>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:6px;font-size:11px;">
-                <span class="muted">Hill difficulty: <strong id="hud-diff-val">${this.settings.difficultyPct}%</strong></span>
-                <input type="range" id="hud-diff-slider" min="50" max="150" step="10" value="${this.settings.difficultyPct}" style="width:120px;accent-color:var(--accent);" />
+                <span style="display:inline-flex;align-items:center;gap:8px;">
+                  <span class="muted" id="hud-ghost-status"></span>
+                  <span class="hud-panel-chevron">▾</span>
+                </span>
+              </button>
+              <div class="hud-panel-body">
+                <div id="hud-spark-slot"></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:6px;font-size:11px;">
+                  <span class="muted">Hill difficulty: <strong id="hud-diff-val">${this.settings.difficultyPct}%</strong></span>
+                  <input type="range" id="hud-diff-slider" min="50" max="150" step="10" value="${this.settings.difficultyPct}" style="width:120px;accent-color:var(--accent);" />
+                </div>
               </div>
             </div>
 
             <div class="hud-center-col">
               <div id="hud-workout-slot"></div>
-              <div class="hud-panel hud-power-spark-card">
-                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:3px;">
+              <div class="hud-panel hud-power-spark-card hud-collapsible ${isCollapsed('power-spark')}" data-hud-panel="power-spark">
+                <button type="button" class="hud-panel-toggle" data-toggle-panel="power-spark" aria-expanded="${expandedAttr('power-spark')}" title="Tap to collapse or expand 2-min power chart">
                   <strong>2-Min Power</strong>
-                  <span class="muted">FTP ${this.profile.ftpW} W</span>
-                </div>
-                <div id="hud-power-spark-slot"></div>
+                  <span style="display:inline-flex;align-items:center;gap:8px;">
+                    <span class="muted">FTP ${this.profile.ftpW} W</span>
+                    <span class="hud-panel-chevron">▾</span>
+                  </span>
+                </button>
+                <div class="hud-panel-body" id="hud-power-spark-slot"></div>
               </div>
             </div>
 
@@ -1430,6 +1726,9 @@ export class RideController {
     });
     this.hudEl.querySelector('#hud-only-btn')?.addEventListener('click', () => {
       this.toggleHudOnlyMode();
+    });
+    this.hudEl.querySelector('#hud-scenic-btn')?.addEventListener('click', () => {
+      this.toggleScenicHud();
     });
     this.hudEl.querySelector('#hud-fullscreen-btn')?.addEventListener('click', () => {
       void this.toggleFullscreen();
@@ -1482,6 +1781,50 @@ export class RideController {
     }
   }
 
+  /**
+   * Wires delegated click handlers once on `#ride-hud-layer` so dynamic HUD buttons
+   * (step skip/prev, intensity bias, panel collapse, scenic restore) never lose clicks
+   * across step transitions or HUD redraws.
+   */
+  private wireHudDelegation(): void {
+    if (this.hudDelegationWired || !this.hudEl?.addEventListener) return;
+    this.hudDelegationWired = true;
+    this.hudEl.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
+
+      const toggleBtn = target.closest('[data-toggle-panel]') as HTMLElement | null;
+      if (toggleBtn) {
+        this.toggleHudPanel(toggleBtn.dataset.togglePanel || '');
+        return;
+      }
+      if (target.closest('#hud-scenic-restore-btn')) {
+        this.toggleScenicHud();
+        return;
+      }
+      if (target.closest('[data-wk-prev]')) {
+        this.skipWorkoutStep('prev');
+        return;
+      }
+      if (target.closest('[data-wk-next]')) {
+        this.skipWorkoutStep('next');
+        return;
+      }
+      if (target.closest('[data-wk-bias-dec]')) {
+        this.adjustWorkoutBias(-WORKOUT_BIAS_STEP_PCT);
+        return;
+      }
+      if (target.closest('[data-wk-bias-inc]')) {
+        this.adjustWorkoutBias(WORKOUT_BIAS_STEP_PCT);
+        return;
+      }
+      if (target.closest('[data-wk-bias-reset]')) {
+        this.resetWorkoutBias();
+        return;
+      }
+    });
+  }
+
   private renderSimDockHtml(): string {
     return `
       <div class="hud-panel hud-sim-dock">
@@ -1527,12 +1870,17 @@ export class RideController {
     };
 
     setText('hud-speed', formatSpeed(isPaused ? 0 : this.physicsState.speedMps, this.profile.units));
-    setText('hud-dist', formatDistance(this.physicsState.distanceM, this.profile.units, 2));
-    setText('hud-time', formatDuration(this.elapsedActiveSec));
+    const distFormatted = formatDistance(this.physicsState.distanceM, this.profile.units, 2);
+    const timeFormatted = formatDuration(this.elapsedActiveSec);
+    setText('hud-dist', distFormatted);
+    setText('hud-time', timeFormatted);
+    setText('hud-scenic-dist', distFormatted);
+    setText('hud-scenic-time', timeFormatted);
 
     const targetDur = this.getTargetDurationSec();
-    if (targetDur != null) {
-      const rem = Math.max(0, Math.ceil(targetDur - this.elapsedActiveSec));
+    const targetRemSec = this.getTargetRemainingSec();
+    if (targetRemSec != null) {
+      const rem = Math.max(0, Math.ceil(targetRemSec));
       setText('hud-remaining', rem > 0 ? formatDuration(rem) : '00:00');
     }
 
@@ -1571,10 +1919,14 @@ export class RideController {
       setText('hud-ghost-status', `${Math.round(pos.progress * 100)}% of route${lapSuffix}`);
     }
 
-    // Center warning / pause / completion banner
+    // Center warning / pause / stacked class transition / completion banner
     const bannerSlot = this.hudEl.querySelector('#hud-banner-slot');
     if (bannerSlot) {
-      const targetDone = targetDur != null && this.elapsedActiveSec >= targetDur;
+      const targetDone = targetRemSec != null && targetRemSec <= 0;
+      const classBanner =
+        this.classTransitionBanner && this.elapsedActiveSec <= this.classTransitionBanner.untilElapsedSec
+          ? this.classTransitionBanner.title
+          : null;
       if (tel.reconnecting || tel.stale || !tel.bridgeConnected) {
         const coasting = !this.physicsState.paused && this.physicsState.speedMps > 0.3;
         bannerSlot.innerHTML = `<div class="hud-center-banner" style="border-color:var(--danger);color:#fca5a5;">Bridge lost — ${coasting ? 'coasting' : 'paused'} (reconnecting automatically…)</div>`;
@@ -1584,7 +1936,9 @@ export class RideController {
         bannerSlot.innerHTML = `<div class="hud-center-banner">Ride Paused — press Resume or P to continue</div>`;
       } else if (this.physicsState.paused && this.elapsedActiveSec < 2) {
         bannerSlot.innerHTML = `<div class="hud-center-banner">Pedal to start riding! ${this.ble.simEnabled ? '(Adjust Simulator sliders below or press ↑/→)' : '(Ensure Peloton tablet is in Just Ride)'}</div>`;
-      } else if (targetDone && this.elapsedActiveSec - targetDur < 20) {
+      } else if (classBanner) {
+        bannerSlot.innerHTML = `<div class="hud-center-banner" style="border-color:var(--sky);color:var(--sky);">🎬 Starting Next Stacked Class: ${escapeHtml(classBanner)}</div>`;
+      } else if (targetDone && targetDur != null && (this.workout.steps.length > 0 ? this.getWorkoutElapsedSec() - targetDur : this.elapsedActiveSec - targetDur) < 20) {
         bannerSlot.innerHTML = `<div class="hud-center-banner" style="border-color:var(--sage);color:var(--sage);">🎉 ${this.workout.steps.length > 0 ? 'Workout Complete!' : 'Target Time Reached!'} Keep riding or press Finish to save.</div>`;
       } else {
         bannerSlot.innerHTML = '';
@@ -1599,13 +1953,61 @@ export class RideController {
 
     // Adult Mode telemetry updates
     const liveWatts = Math.round(tel.powerW);
+    const liveCad = Math.round(tel.cadenceRpm);
     setText('hud-watts', String(liveWatts));
-    setText('hud-cadence', String(Math.round(tel.cadenceRpm)));
+    setText('hud-cadence', String(liveCad));
+    setText('hud-scenic-watts', String(liveWatts));
+    setText('hud-scenic-cadence', String(liveCad));
     setText('hud-resistance', tel.resistancePct != null ? `${Math.round(tel.resistancePct)}` : '--');
     setText('hud-kj', this.totalOutputKj >= 10 ? String(Math.round(this.totalOutputKj)) : this.totalOutputKj.toFixed(1));
     setText('hud-hr', tel.hrBpm != null ? String(Math.round(tel.hrBpm)) : '--');
     setText('hud-grade', `${(pos.grade * 100).toFixed(1)}%`);
     setText('hud-fps', `${this.renderer?.currentFps ?? 60} fps`);
+
+    // Live Session Averages + Projected kJ (in-place text updates)
+    const sampleCount = this.samples?.length ?? 0;
+    const liveAvgs = computeLiveSessionAverages({
+      sampleCount,
+      sumPowerW: this.sumPowerW ?? 0,
+      sumCadenceRpm: this.sumCadenceRpm ?? 0,
+      sumResistancePct: this.sumResistancePct ?? 0,
+      resistanceCount: this.resistanceSampleCount ?? 0,
+      elapsedActiveSec: this.elapsedActiveSec,
+      totalOutputKj: this.totalOutputKj ?? 0,
+      targetDurationSec: targetDur,
+    });
+    setText('hud-avg-watts', sampleCount > 0 ? `avg ${liveAvgs.avgPowerW}W` : 'avg —');
+    setText('hud-avg-cadence', sampleCount > 0 ? `avg ${liveAvgs.avgCadenceRpm}` : 'avg —');
+    setText(
+      'hud-avg-resistance',
+      liveAvgs.avgResistancePct != null ? `avg ${liveAvgs.avgResistancePct}%` : 'avg —'
+    );
+    if (targetDur != null) {
+      setText(
+        'hud-proj-kj',
+        liveAvgs.projectedTotalKj != null ? `proj ${liveAvgs.projectedTotalKj} kJ` : 'proj —'
+      );
+    }
+
+    // Live PR Pacemaker (±kJ)
+    const prEl = this.hudEl.querySelector('#hud-pr-pacemaker') as HTMLElement | null;
+    if (prEl) {
+      if (this.prPace && this.elapsedActiveSec >= 5) {
+        const pace = computeLivePrPaceDelta({
+          elapsedSec: this.elapsedActiveSec,
+          currentOutputKj: this.totalOutputKj ?? 0,
+          prMinutes: this.prPace.minutes,
+          prOutputKj: this.prPace.outputKj,
+          prCumulativeKj: this.prPace.cumulativeKj,
+        });
+        prEl.style.display = 'inline-flex';
+        prEl.textContent = `🏆 ${pace.label}`;
+        prEl.classList.toggle('ahead', pace.ahead);
+        prEl.classList.toggle('behind', !pace.ahead);
+      } else {
+        prEl.style.display = 'none';
+      }
+    }
 
     const pZone = getPowerZone(tel.powerW, this.profile.ftpW, this.profile.powerZones);
     const pZoneEl = this.hudEl.querySelector('#hud-pzone') as HTMLElement | null;
@@ -1621,8 +2023,9 @@ export class RideController {
       if (hZone) hZoneEl.style.color = hZone.color;
     }
 
+    const biasPct = clampWorkoutBiasPct(this.workoutBiasPct ?? 100);
     const wk = this.getCurrentWorkoutStep();
-    const wkTargetW = wk ? Math.round(this.profile.ftpW * wk.step.targetFtpPct) : null;
+    const wkTargetW = wk ? getEffectiveStepTargetWatts(wk.step, this.profile.ftpW, biasPct) : null;
 
     // 7-segment Power Zone Bar (updated in place so CSS transitions glide smoothly)
     const pzSlot = this.hudEl.querySelector('#hud-pz-bar-slot');
@@ -1644,16 +2047,20 @@ export class RideController {
         tel.powerW,
         this.profile.ftpW,
         tel.cadenceRpm,
-        (w, c) => this.resistanceMap.lookup(w, c)
+        (w, c) => this.resistanceMap.lookup(w, c),
+        biasPct,
+        this.profile.powerZones
       );
       if (cueCard) {
-        cueCard.className = `hud-panel hud-cue-card ${wCue.action}`;
+        cueCard.classList.remove('add', 'hold', 'ease');
+        cueCard.classList.add(wCue.action);
       }
       setText('hud-cue-headline', wCue.headline);
       const cadSuffix = wk.step.cadenceTarget ? ` · ${wk.step.cadenceTarget} rpm` : '';
+      const biasSuffix = biasPct !== 100 ? ` · ${biasPct}%` : '';
       setText(
         'hud-cue-band',
-        `Workout target: ${wCue.targetW} W (${wCue.targetMinW}–${wCue.targetMaxW} W)${cadSuffix}`
+        `Workout target: ${wCue.targetW} W (${wCue.targetMinW}–${wCue.targetMaxW} W)${cadSuffix}${biasSuffix}`
       );
       setText(
         'hud-cue-learned',
@@ -1671,7 +2078,8 @@ export class RideController {
         (w, c) => this.resistanceMap.lookup(w, c)
       );
       if (cueCard) {
-        cueCard.className = `hud-panel hud-cue-card ${cue.action}`;
+        cueCard.classList.remove('add', 'hold', 'ease');
+        cueCard.classList.add(cue.action);
       }
       setText('hud-cue-headline', cue.headline);
       setText('hud-cue-band', `Target band: ${cue.targetMinW}–${cue.targetMaxW} W`);
@@ -1704,7 +2112,7 @@ export class RideController {
     const pSparkSlot = this.hudEl.querySelector('#hud-power-spark-slot');
     if (pSparkSlot) {
       const lastPt = this.recentPowerPoints[this.recentPowerPoints.length - 1];
-      const pKey = `${this.recentPowerPoints.length}:${lastPt?.t ?? 0}:${liveWatts}:${wkTargetW ?? '-'}`;
+      const pKey = `${this.recentPowerPoints.length}:${lastPt?.t ?? 0}:${liveWatts}:${wkTargetW ?? '-'}:${biasPct}`;
       if (pKey !== this.powerSparkKey || !pSparkSlot.firstChild) {
         this.powerSparkKey = pKey;
         const series =
@@ -1716,7 +2124,7 @@ export class RideController {
     }
 
     // Structured workout ERG-like target bar (updated in place within a step so
-    // `.target-actual-marker` CSS transition plays smoothly at 5 Hz)
+    // `.target-actual-marker` CSS transition plays smoothly at 5 Hz and controls keep focus/clicks)
     const wkSlot = this.hudEl.querySelector('#hud-workout-slot');
     if (wkSlot) {
       if (wk) {
@@ -1731,22 +2139,61 @@ export class RideController {
           tel.powerW < lowW ? '↑ Add power' : tel.powerW > highW ? '↓ Ease slightly' : '✓ On target';
         const arrowColor =
           tel.powerW < lowW ? 'var(--accent)' : tel.powerW > highW ? 'var(--sky)' : 'var(--sage)';
-        const stepKey = `${wk.stepIdx}:${this.workout.steps.length}:${wk.step.label}:${targetW}:${wk.step.cadenceTarget ?? ''}`;
+        const effFtpPct = Math.round(wk.step.targetFtpPct * biasPct);
+        const upNextText = formatUpNextStepPreview(
+          wk.nextStep,
+          this.profile.ftpW,
+          this.profile.powerZones,
+          biasPct,
+          wk.step.classTitle
+        );
+        const adherencePct = computeWorkoutAdherencePct(
+          this.workoutInZoneSec ?? 0,
+          this.workoutTargetSec ?? 0
+        );
+        const adherenceText =
+          adherencePct != null && (this.workoutTargetSec ?? 0) >= 3
+            ? `In-Zone ${adherencePct}%`
+            : '';
+        const classTag =
+          wk.step.classTitle && wk.step.classTotal && wk.step.classTotal > 1
+            ? `<span class="badge badge-sky" style="font-size:10px;">Class ${(wk.step.classIndex ?? 0) + 1}/${wk.step.classTotal} · ${escapeHtml(wk.step.classTitle)}</span>`
+            : '';
+        const biasBadge =
+          biasPct !== 100
+            ? `<button type="button" class="badge badge-accent hud-wk-bias-badge" data-wk-bias-reset title="Tap to reset workout intensity bias to 100%">Bias ${biasPct}% ↺</button>`
+            : '';
+        const isLastStep = wk.stepIdx >= this.workout.steps.length - 1;
+        const stepKey = `${wk.stepIdx}:${this.workout.steps.length}:${wk.step.label}:${targetW}:${wk.step.cadenceTarget ?? ''}:${biasPct}:${wk.step.classTitle ?? ''}`;
 
         const existingBar = wkSlot.querySelector('.hud-workout-bar') as HTMLElement | null;
         if (!existingBar || existingBar.getAttribute('data-wk-key') !== stepKey) {
           wkSlot.innerHTML = `
             <div class="hud-panel hud-workout-bar" data-wk-key="${escapeHtml(stepKey)}">
-              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
-                <strong>${escapeHtml(wk.step.label)} (${wk.stepIdx + 1}/${this.workout.steps.length})</strong>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong>${escapeHtml(wk.step.label)} (${wk.stepIdx + 1}/${this.workout.steps.length})</strong>
+                  ${classTag}
+                  ${biasBadge}
+                </div>
                 <span class="mono hud-wk-status" style="color:${arrowColor};font-weight:700;">${arrow} · ${formatDuration(wk.remainingSec)}</span>
               </div>
-              <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
-                Target: <strong class="mono" style="color:var(--text);">${targetW} W</strong> (${Math.round(wk.step.targetFtpPct * 100)}% FTP)${wk.step.cadenceTarget ? ` · Cadence ${wk.step.cadenceTarget} rpm` : ''}
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;color:var(--text-muted);margin-top:3px;flex-wrap:wrap;">
+                <span>Target: <strong class="mono" style="color:var(--text);">${targetW} W</strong> (${effFtpPct}% FTP)${wk.step.cadenceTarget ? ` · Cad ${wk.step.cadenceTarget} rpm` : ''}</span>
+                <span class="mono hud-wk-adherence" style="color:var(--sage);font-weight:700;">${adherenceText}</span>
               </div>
               <div class="target-meter">
                 <div class="target-zone-band" style="left:${bandLeft}%;width:${bandWidth}%;"></div>
                 <div class="target-actual-marker" style="left:${actualLeft}%;"></div>
+              </div>
+              <div class="hud-wk-footer">
+                <span class="hud-wk-upnext" title="${escapeHtml(upNextText)}">${escapeHtml(upNextText)}</span>
+                <div class="hud-wk-actions">
+                  <button type="button" class="btn btn-sm hud-wk-btn" data-wk-prev title="Previous step" aria-label="Previous step">⏮</button>
+                  <button type="button" class="btn btn-sm hud-wk-btn" data-wk-next ${isLastStep ? 'disabled' : ''} title="Next step" aria-label="Next step">⏭</button>
+                  <button type="button" class="btn btn-sm hud-wk-btn" data-wk-bias-dec ${biasPct <= WORKOUT_BIAS_MIN_PCT ? 'disabled' : ''} title="Decrease workout target 5% ([)">−5%</button>
+                  <button type="button" class="btn btn-sm hud-wk-btn" data-wk-bias-inc ${biasPct >= WORKOUT_BIAS_MAX_PCT ? 'disabled' : ''} title="Increase workout target 5% (])">+5%</button>
+                </div>
               </div>
             </div>
           `;
@@ -1755,6 +2202,10 @@ export class RideController {
           if (statusEl) {
             statusEl.textContent = `${arrow} · ${formatDuration(wk.remainingSec)}`;
             statusEl.style.color = arrowColor;
+          }
+          const adhEl = existingBar.querySelector('.hud-wk-adherence') as HTMLElement | null;
+          if (adhEl) {
+            adhEl.textContent = adherenceText;
           }
           const markerEl = existingBar.querySelector('.target-actual-marker') as HTMLElement | null;
           if (markerEl) {

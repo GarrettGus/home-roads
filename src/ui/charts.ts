@@ -1,5 +1,6 @@
 import { PowerZoneBand, RideSample, Units, WorkoutStep } from '../types';
 import { computePowerZoneBarPosition, DEFAULT_POWER_ZONES, getPowerZone } from '../engine/zones';
+import type { WeeklyTrendPoint } from '../engine/analytics';
 import { escapeHtml, formatDuration, formatElevation } from './format';
 
 export interface LivePowerSparkPoint {
@@ -279,13 +280,16 @@ export function buildPowerTelemetrySvg(
     .join(' ');
   const npY = yOf(normalizedPowerW).toFixed(1);
 
-  return `<svg class="telemetry-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Power graph with Power Zone shading">
+  return `<svg class="telemetry-svg telemetry-scrub-svg" data-chart-metric="power" data-t0="${t0}" data-t-span="${tSpan}" data-pad-l="${padL}" data-pad-r="${padR}" data-pad-t="${padT}" data-pad-b="${padB}" data-w="${w}" data-h="${h}" data-min-v="0" data-max-v="${maxW}" viewBox="0 0 ${w} ${h}" role="img" aria-label="Power graph with Power Zone shading">
     ${zoneRects}
     ${yTicks}
     ${xTicks}
     <line x1="${padL}" y1="${npY}" x2="${w - padR}" y2="${npY}" stroke="#f4f1ea" stroke-opacity="0.65" stroke-dasharray="5 4" stroke-width="1.2" />
     <text x="${padL + 6}" y="${Math.max(padT + 10, Number(npY) - 4)}" fill="#f4f1ea" fill-opacity="0.85" font-size="10" font-family="monospace">NP ${normalizedPowerW} W</text>
     <path d="${linePath}" fill="none" stroke="#e88c30" stroke-width="1.8" stroke-linejoin="round" />
+    <line class="telemetry-crosshair" x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#f4f1ea" stroke-opacity="0.85" stroke-width="1.2" stroke-dasharray="3 2" style="display:none;" />
+    <circle class="telemetry-hover-dot" cx="${padL}" cy="${padT + plotH}" r="4.5" fill="#e88c30" stroke="#f4f1ea" stroke-width="1.8" style="display:none;" />
+    <rect class="telemetry-hit-area" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" />
   </svg>`;
 }
 
@@ -295,6 +299,7 @@ export function buildPowerTelemetrySvg(
 export function buildMetricTelemetrySvg(
   samples: RideSample[],
   opts: {
+    metricKey?: 'cadence' | 'resistance' | 'hr' | 'elevation';
     label: string;
     unit: string;
     color: string;
@@ -329,8 +334,9 @@ export function buildMetricTelemetrySvg(
   const padB = 22;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
-  const t0 = pts[0].t;
-  const tSpan = Math.max(1, pts[pts.length - 1].t - t0);
+  const t0 = samples[0]?.t ?? pts[0].t;
+  const lastSampleT = samples[samples.length - 1]?.t ?? pts[pts.length - 1].t;
+  const tSpan = Math.max(1, lastSampleT - t0);
 
   const xOf = (t: number) => padL + ((t - t0) / tSpan) * plotW;
   const yOf = (v: number) => padT + plotH - ((v - minV) / spanV) * plotH;
@@ -362,14 +368,18 @@ export function buildMetricTelemetrySvg(
     ? `<path d="${linePath} L${xOf(pts[pts.length - 1].t).toFixed(1)},${(padT + plotH).toFixed(1)} L${xOf(pts[0].t).toFixed(1)},${(padT + plotH).toFixed(1)} Z" fill="${opts.color}" fill-opacity="0.18" />`
     : '';
   const avgY = yOf(avgV).toFixed(1);
+  const metricKey = opts.metricKey ?? opts.label.toLowerCase();
 
-  return `<svg class="telemetry-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="${opts.label} telemetry graph">
+  return `<svg class="telemetry-svg telemetry-scrub-svg" data-chart-metric="${escapeHtml(metricKey)}" data-t0="${t0}" data-t-span="${tSpan}" data-pad-l="${padL}" data-pad-r="${padR}" data-pad-t="${padT}" data-pad-b="${padB}" data-w="${w}" data-h="${h}" data-min-v="${minV.toFixed(3)}" data-max-v="${maxV.toFixed(3)}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${opts.label} telemetry graph">
     ${yTicks}
     ${xTicks}
     ${areaPath}
     <line x1="${padL}" y1="${avgY}" x2="${w - padR}" y2="${avgY}" stroke="${opts.color}" stroke-opacity="0.45" stroke-dasharray="4 3" stroke-width="1" />
     <path d="${linePath}" fill="none" stroke="${opts.color}" stroke-width="1.8" stroke-linejoin="round" />
     <text x="${w - padR - 4}" y="${padT + 10}" text-anchor="end" fill="#98a6b3" font-size="10" font-family="monospace">avg ${fmt(avgV)} ${opts.unit} · max ${fmt(rawMax)} ${opts.unit}</text>
+    <line class="telemetry-crosshair" x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#f4f1ea" stroke-opacity="0.85" stroke-width="1.2" stroke-dasharray="3 2" style="display:none;" />
+    <circle class="telemetry-hover-dot" cx="${padL}" cy="${padT + plotH}" r="4.2" fill="${opts.color}" stroke="#f4f1ea" stroke-width="1.6" style="display:none;" />
+    <rect class="telemetry-hit-area" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" />
   </svg>`;
 }
 
@@ -378,6 +388,7 @@ export function buildMetricTelemetrySvg(
  */
 export function buildElevationTelemetrySvg(samples: RideSample[], units: Units): string {
   return buildMetricTelemetrySvg(samples, {
+    metricKey: 'elevation',
     label: 'Elevation',
     unit: units === 'metric' ? 'm' : 'ft',
     color: '#34a86e',
@@ -385,6 +396,334 @@ export function buildElevationTelemetrySvg(samples: RideSample[], units: Units):
     getValue: (s) => (units === 'metric' ? s.elevationM : s.elevationM * 3.28084),
     formatTick: (v) => `${Math.round(v)}`,
   });
+}
+
+/**
+ * Binary-searches sorted RideSamples for the sample closest to `targetSec`.
+ */
+export function findNearestSampleByTime(samples: RideSample[], targetSec: number): RideSample | null {
+  if (!samples || samples.length === 0) return null;
+  if (targetSec <= samples[0].t) return samples[0];
+  const last = samples[samples.length - 1];
+  if (targetSec >= last.t) return last;
+
+  let lo = 0;
+  let hi = samples.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid].t <= targetSec) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(samples[lo].t - targetSec) <= Math.abs(samples[hi].t - targetSec)
+    ? samples[lo]
+    : samples[hi];
+}
+
+/**
+ * Formats the synchronized telemetry crosshair tooltip readout HTML for a scrubbed sample.
+ */
+export function buildTelemetryScrubReadoutHtml(
+  sample: RideSample,
+  ftpW: number,
+  units: Units,
+  customBands?: PowerZoneBand[]
+): string {
+  const pz = getPowerZone(sample.power, ftpW, customBands);
+  const gradeSign = sample.gradePct > 0 ? '+' : '';
+  const eleStr = formatElevation(sample.elevationM, units);
+  return `
+    <span class="scrub-item"><strong>${formatDuration(sample.t)}</strong></span>
+    <span class="scrub-item"><strong style="color:${pz.color};">${Math.round(sample.power)} W</strong> <span class="badge" style="color:${pz.color};">Z${pz.zone} ${escapeHtml(pz.name)}</span></span>
+    <span class="scrub-item"><span class="muted">Cad</span> <strong>${Math.round(sample.cadence)} rpm</strong></span>
+    <span class="scrub-item"><span class="muted">Res</span> <strong>${sample.resistance != null ? `${Math.round(sample.resistance)}%` : '—'}</strong></span>
+    <span class="scrub-item"><span class="muted">HR</span> <strong>${sample.hr != null ? `${Math.round(sample.hr)} bpm` : '—'}</strong></span>
+    <span class="scrub-item"><span class="muted">Elev</span> <strong>${eleStr}</strong> <span class="muted">(${gradeSign}${sample.gradePct.toFixed(1)}%)</span></span>
+  `;
+}
+
+/**
+ * Wires synchronized desktop hover + tablet/mobile touch-drag crosshairs across all
+ * `.telemetry-scrub-svg` charts inside `container`.
+ */
+export function wireTelemetryCrosshairs(
+  container: Element,
+  samples: RideSample[],
+  opts: {
+    ftpW: number;
+    units: Units;
+    customBands?: PowerZoneBand[];
+    readoutSelector?: string;
+  }
+): void {
+  if (!samples || samples.length < 2) return;
+  const svgs = Array.from(container.querySelectorAll('.telemetry-scrub-svg')) as SVGSVGElement[];
+  if (svgs.length === 0) return;
+
+  const readoutEl = container.querySelector(opts.readoutSelector ?? '#telemetry-scrub-readout') as HTMLElement | null;
+  const defaultReadoutHtml =
+    readoutEl?.getAttribute('data-default-html') ??
+    '<span class="muted">Hover or drag across any graph to scrub synchronized telemetry.</span>';
+
+  const getMetricValue = (sample: RideSample, metric: string): number | null => {
+    switch (metric) {
+      case 'power':
+        return sample.power;
+      case 'cadence':
+        return sample.cadence;
+      case 'resistance':
+        return sample.resistance;
+      case 'hr':
+        return sample.hr;
+      case 'elevation':
+        return opts.units === 'metric' ? sample.elevationM : sample.elevationM * 3.28084;
+      default:
+        return null;
+    }
+  };
+
+  const syncToTime = (targetSec: number) => {
+    const sample = findNearestSampleByTime(samples, targetSec);
+    if (!sample) return;
+
+    if (readoutEl) {
+      readoutEl.innerHTML = buildTelemetryScrubReadoutHtml(sample, opts.ftpW, opts.units, opts.customBands);
+      readoutEl.classList.add('active');
+    }
+
+    for (const svg of svgs) {
+      const metric = svg.dataset.chartMetric || '';
+      const t0 = Number(svg.dataset.t0 || 0);
+      const tSpan = Math.max(1, Number(svg.dataset.tSpan || 1));
+      const padL = Number(svg.dataset.padL || 44);
+      const padR = Number(svg.dataset.padR || 14);
+      const padT = Number(svg.dataset.padT || 10);
+      const padB = Number(svg.dataset.padB || 22);
+      const w = Number(svg.dataset.w || 760);
+      const h = Number(svg.dataset.h || 122);
+      const minV = Number(svg.dataset.minV || 0);
+      const maxV = Number(svg.dataset.maxV || 100);
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+
+      const frac = Math.max(0, Math.min(1, (sample.t - t0) / tSpan));
+      const x = padL + frac * plotW;
+
+      const line = svg.querySelector('.telemetry-crosshair') as SVGLineElement | null;
+      if (line) {
+        line.setAttribute('x1', x.toFixed(1));
+        line.setAttribute('x2', x.toFixed(1));
+        line.style.display = '';
+      }
+
+      const dot = svg.querySelector('.telemetry-hover-dot') as SVGCircleElement | null;
+      const val = getMetricValue(sample, metric);
+      if (dot) {
+        if (val != null && Number.isFinite(val)) {
+          const spanV = Math.max(1, maxV - minV);
+          const clampedV = Math.max(minV, Math.min(maxV, val));
+          const y = padT + plotH - ((clampedV - minV) / spanV) * plotH;
+          dot.setAttribute('cx', x.toFixed(1));
+          dot.setAttribute('cy', y.toFixed(1));
+          dot.style.display = '';
+        } else {
+          dot.style.display = 'none';
+        }
+      }
+    }
+  };
+
+  const clearCrosshairs = () => {
+    for (const svg of svgs) {
+      const line = svg.querySelector('.telemetry-crosshair') as SVGLineElement | null;
+      const dot = svg.querySelector('.telemetry-hover-dot') as SVGCircleElement | null;
+      if (line) line.style.display = 'none';
+      if (dot) dot.style.display = 'none';
+    }
+    if (readoutEl) {
+      readoutEl.innerHTML = defaultReadoutHtml;
+      readoutEl.classList.remove('active');
+    }
+  };
+
+  const timeFromClientX = (svg: SVGSVGElement, clientX: number): number => {
+    const rect = svg.getBoundingClientRect();
+    const w = Number(svg.dataset.w || 760);
+    const padL = Number(svg.dataset.padL || 44);
+    const padR = Number(svg.dataset.padR || 14);
+    const t0 = Number(svg.dataset.t0 || 0);
+    const tSpan = Math.max(1, Number(svg.dataset.tSpan || 1));
+    const plotW = w - padL - padR;
+    const svgX = rect.width > 0 ? ((clientX - rect.left) / rect.width) * w : padL;
+    const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+    return t0 + frac * tSpan;
+  };
+
+  for (const svg of svgs) {
+    let dragging = false;
+    svg.addEventListener('pointerdown', (e) => {
+      dragging = true;
+      try {
+        svg.setPointerCapture?.(e.pointerId);
+      } catch {
+        // ignore synthetic events
+      }
+      syncToTime(timeFromClientX(svg, e.clientX));
+    });
+    svg.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'mouse' || dragging) {
+        syncToTime(timeFromClientX(svg, e.clientX));
+      }
+    });
+    svg.addEventListener('pointerup', () => {
+      dragging = false;
+    });
+    svg.addEventListener('pointercancel', () => {
+      dragging = false;
+    });
+    svg.addEventListener('pointerleave', (e) => {
+      if (e.pointerType === 'mouse' && !dragging) {
+        clearCrosshairs();
+      }
+    });
+  }
+}
+
+export type LongitudinalTrendMetric = 'kj' | 'tss' | 'ftp';
+
+/**
+ * Renders an 8–12 week longitudinal SVG trend chart for weekly Total Output (kJ),
+ * weekly TSS, or FTP progression, annotating weekly ride counts cleanly.
+ */
+export function buildLongitudinalTrendSvg(
+  weeks: WeeklyTrendPoint[],
+  metric: LongitudinalTrendMetric
+): string {
+  const w = 780;
+  const h = 210;
+  const padL = 48;
+  const padR = 18;
+  const padT = 22;
+  const padB = 42;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  if (!weeks || weeks.length === 0) {
+    return `<div class="muted" style="padding:20px;text-align:center;">No weekly trend data yet.</div>`;
+  }
+
+  const values = weeks.map((wk) =>
+    metric === 'kj' ? wk.totalOutputKj : metric === 'tss' ? wk.totalTss : wk.ftpW
+  );
+
+  const color = metric === 'kj' ? '#38bdf8' : metric === 'tss' ? '#e88c30' : '#34a86e';
+  const unit = metric === 'kj' ? 'kJ' : metric === 'tss' ? 'TSS' : 'W';
+  const metricLabel =
+    metric === 'kj' ? 'Weekly Output (kJ)' : metric === 'tss' ? 'Weekly TSS' : 'FTP Progression (W)';
+
+  const rawMax = Math.max(...values, metric === 'ftp' ? 100 : 10);
+  const rawMin = metric === 'ftp' ? Math.max(0, Math.min(...values) - 20) : 0;
+  const maxV =
+    metric === 'ftp'
+      ? Math.ceil((rawMax + 15) / 10) * 10
+      : Math.ceil((rawMax * 1.15) / 10) * 10 || 100;
+  const spanV = Math.max(1, maxV - rawMin);
+
+  const yOf = (v: number) => padT + plotH - ((Math.max(rawMin, v) - rawMin) / spanV) * plotH;
+  const slotW = plotW / weeks.length;
+
+  const yTicks = [0, 0.5, 1]
+    .map((f) => {
+      const v = Math.round(rawMin + spanV * f);
+      const y = yOf(v).toFixed(1);
+      return `
+        <line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="rgba(244,241,234,0.08)" stroke-width="1" />
+        <text x="${padL - 8}" y="${Number(y) + 3}" text-anchor="end" fill="#98a6b3" font-size="10" font-family="monospace">${v}</text>
+      `;
+    })
+    .join('');
+
+  const xLabels = weeks
+    .map((wk, i) => {
+      const cx = (padL + slotW * (i + 0.5)).toFixed(1);
+      const showDate = weeks.length <= 8 || i % 2 === 0 || i === weeks.length - 1;
+      const ridesTag = wk.rideCount > 0 ? `${wk.rideCount}r` : '·';
+      return `
+        ${showDate ? `<text x="${cx}" y="${h - 20}" text-anchor="middle" fill="#98a6b3" font-size="10" font-family="monospace">${escapeHtml(wk.weekLabel)}</text>` : ''}
+        <text x="${cx}" y="${h - 6}" text-anchor="middle" fill="${wk.rideCount > 0 ? '#f4f1ea' : '#6f7e8c'}" fill-opacity="${wk.rideCount > 0 ? '0.8' : '0.45'}" font-size="9" font-family="monospace">${ridesTag}</text>
+      `;
+    })
+    .join('');
+
+  if (metric === 'ftp') {
+    const pts = weeks.map((wk, i) => ({
+      x: padL + slotW * (i + 0.5),
+      y: yOf(wk.ftpW),
+      wk,
+    }));
+    const linePath = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+      .join(' ');
+    const areaPath = `${linePath} L${pts[pts.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${pts[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+    const dots = pts
+      .map((p, i) => {
+        const showVal =
+          i === 0 ||
+          i === pts.length - 1 ||
+          p.wk.ftpW !== pts[i - 1].wk.ftpW;
+        return `
+          <g>
+            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${i === pts.length - 1 ? 5 : 3.8}" fill="${color}" stroke="#0f1419" stroke-width="1.6">
+              <title>Week of ${escapeHtml(p.wk.weekLabel)}: FTP ${p.wk.ftpW} W · ${p.wk.rideCount} rides (${Math.round(p.wk.totalOutputKj)} kJ, ${p.wk.totalTss} TSS)</title>
+            </circle>
+            ${showVal ? `<text x="${p.x.toFixed(1)}" y="${(p.y - 8).toFixed(1)}" text-anchor="middle" fill="#f4f1ea" font-size="10" font-family="monospace" font-weight="700">${p.wk.ftpW}W</text>` : ''}
+          </g>
+        `;
+      })
+      .join('');
+
+    return `<svg class="telemetry-svg trend-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="${metricLabel} chart">
+      ${yTicks}
+      <path d="${areaPath}" fill="${color}" fill-opacity="0.16" />
+      <path d="${linePath}" fill="none" stroke="${color}" stroke-width="2.4" stroke-linejoin="round" />
+      ${dots}
+      ${xLabels}
+      <text x="${w - padR}" y="12" text-anchor="end" fill="#98a6b3" font-size="10" font-family="monospace">Bottom row: rides/week</text>
+    </svg>`;
+  }
+
+  // Bar chart for weekly Output (kJ) or weekly TSS
+  const nonZero = values.filter((v) => v > 0);
+  const avgActive = nonZero.length > 0 ? nonZero.reduce((a, b) => a + b, 0) / nonZero.length : 0;
+  const avgY = avgActive > 0 ? yOf(avgActive).toFixed(1) : null;
+  const barW = Math.max(12, Math.min(44, slotW * 0.62));
+
+  const bars = weeks
+    .map((wk, i) => {
+      const val = values[i];
+      const cx = padL + slotW * (i + 0.5);
+      const x = cx - barW / 2;
+      const y = yOf(val);
+      const bh = Math.max(val > 0 ? 3 : 0, padT + plotH - y);
+      const isCurrent = i === weeks.length - 1;
+      const valText = metric === 'kj' ? `${Math.round(val)}` : `${Math.round(val)}`;
+      return `
+        <g>
+          <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="4" fill="${color}" fill-opacity="${isCurrent ? '0.95' : '0.72'}">
+            <title>Week of ${escapeHtml(wk.weekLabel)}: ${Math.round(wk.totalOutputKj)} kJ · ${wk.totalTss} TSS · ${wk.rideCount} ${wk.rideCount === 1 ? 'ride' : 'rides'} (${wk.totalMinutes} min)</title>
+          </rect>
+          ${val > 0 ? `<text x="${cx.toFixed(1)}" y="${Math.max(padT - 4, y - 5).toFixed(1)}" text-anchor="middle" fill="#f4f1ea" font-size="9.5" font-family="monospace">${valText}</text>` : ''}
+        </g>
+      `;
+    })
+    .join('');
+
+  return `<svg class="telemetry-svg trend-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="${metricLabel} chart">
+    ${yTicks}
+    ${avgY ? `<line x1="${padL}" y1="${avgY}" x2="${w - padR}" y2="${avgY}" stroke="${color}" stroke-opacity="0.45" stroke-dasharray="4 3" stroke-width="1.2" /><text x="${padL + 6}" y="${Math.max(padT + 9, Number(avgY) - 4)}" fill="${color}" font-size="10" font-family="monospace">Active avg: ${Math.round(avgActive)} ${unit}</text>` : ''}
+    ${bars}
+    ${xLabels}
+    <text x="${w - padR}" y="12" text-anchor="end" fill="#98a6b3" font-size="10" font-family="monospace">Bottom row: rides/week</text>
+  </svg>`;
 }
 
 export function formatElevationRange(samples: RideSample[], units: Units): string {

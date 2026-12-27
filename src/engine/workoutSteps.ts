@@ -1,4 +1,211 @@
-import { Workout, WorkoutCategory, WorkoutStep } from '../types';
+import { PowerZoneBand, Workout, WorkoutCategory, WorkoutStep } from '../types';
+import { getPowerZone } from './zones';
+
+export const WORKOUT_BIAS_MIN_PCT = 70;
+export const WORKOUT_BIAS_MAX_PCT = 130;
+export const WORKOUT_BIAS_STEP_PCT = 5;
+
+export function clampWorkoutBiasPct(biasPct: number): number {
+  if (!Number.isFinite(biasPct)) return 100;
+  return Math.max(WORKOUT_BIAS_MIN_PCT, Math.min(WORKOUT_BIAS_MAX_PCT, Math.round(biasPct)));
+}
+
+export function adjustWorkoutBiasPct(currentPct: number, deltaPct: number): number {
+  return clampWorkoutBiasPct(clampWorkoutBiasPct(currentPct) + deltaPct);
+}
+
+export function getEffectiveStepFtpPct(step: Pick<WorkoutStep, 'targetFtpPct'>, biasPct = 100): number {
+  const scale = clampWorkoutBiasPct(biasPct) / 100;
+  return step.targetFtpPct * scale;
+}
+
+export function getEffectiveStepTargetWatts(
+  step: Pick<WorkoutStep, 'targetFtpPct'>,
+  ftpW: number,
+  biasPct = 100
+): number {
+  const safeFtp = Math.max(50, ftpW);
+  return Math.max(10, Math.round(safeFtp * getEffectiveStepFtpPct(step, biasPct)));
+}
+
+export function formatStepDurationCompact(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (h > 0) return `${h}:${pad(m)}:${pad(rem)}`;
+  return `${m}:${pad(rem)}`;
+}
+
+/**
+ * Formats the "Up Next" step preview string shown on the live workout HUD bar.
+ * Returns "Final interval" when on the last step.
+ */
+export function formatUpNextStepPreview(
+  nextStep: WorkoutStep | null,
+  ftpW: number,
+  customBands?: PowerZoneBand[],
+  biasPct = 100,
+  currentClassTitle?: string
+): string {
+  if (!nextStep) return 'Final interval';
+  const targetW = getEffectiveStepTargetWatts(nextStep, ftpW, biasPct);
+  const zone = getPowerZone(targetW, ftpW, customBands);
+  const dur = formatStepDurationCompact(nextStep.durationSec);
+  const label = nextStep.label.trim();
+  const hasZonePrefix = /\bZ[1-7]\b/i.test(label);
+  const isWarmCool = /\b(warm[\s-]?up|cool[\s-]?down|recovery|spin)\b/i.test(label);
+  const stepText = hasZonePrefix || isWarmCool ? label : `Z${zone.zone} ${label}`;
+  if (nextStep.classTitle && nextStep.classTitle !== currentClassTitle) {
+    return `Next class: ${nextStep.classTitle} · ${stepText} · ${dur}`;
+  }
+  return `Next: ${stepText} · ${dur}`;
+}
+
+export interface ActiveWorkoutStepInfo {
+  step: WorkoutStep;
+  stepIdx: number;
+  nextStep: WorkoutStep | null;
+  stepStartSec: number;
+  stepElapsedSec: number;
+  remainingSec: number;
+  totalSec: number;
+  workoutElapsedSec: number;
+}
+
+/**
+ * Resolves the active step, upcoming step, and step timing for a workout at `workoutElapsedSec`.
+ */
+export function getWorkoutStepAtElapsed(
+  steps: WorkoutStep[],
+  workoutElapsedSec: number
+): ActiveWorkoutStepInfo | null {
+  if (!steps || steps.length === 0) return null;
+  const clamped = Math.max(0, workoutElapsedSec);
+  const totalSec = steps.reduce((s, st) => s + Math.max(0, st.durationSec), 0);
+  let accum = 0;
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    const dur = Math.max(0, st.durationSec);
+    if (clamped < accum + dur) {
+      return {
+        step: st,
+        stepIdx: i,
+        nextStep: i + 1 < steps.length ? steps[i + 1] : null,
+        stepStartSec: accum,
+        stepElapsedSec: clamped - accum,
+        remainingSec: Math.ceil(accum + dur - clamped),
+        totalSec,
+        workoutElapsedSec: clamped,
+      };
+    }
+    accum += dur;
+  }
+  return null;
+}
+
+/**
+ * Computes the new `workoutOffsetSec` needed to jump cleanly to the previous or next step
+ * without altering the ride's true `elapsedActiveSec`.
+ */
+export function computeWorkoutStepJumpOffset(
+  steps: WorkoutStep[],
+  elapsedActiveSec: number,
+  currentOffsetSec: number,
+  direction: 'prev' | 'next'
+): { offsetSec: number; targetStepIdx: number } | null {
+  if (!steps || steps.length === 0) return null;
+  const starts: number[] = [];
+  let accum = 0;
+  for (const st of steps) {
+    starts.push(accum);
+    accum += Math.max(0, st.durationSec);
+  }
+  const currentWorkoutSec = Math.max(0, elapsedActiveSec + currentOffsetSec);
+  const active = getWorkoutStepAtElapsed(steps, currentWorkoutSec);
+
+  let targetIdx: number;
+  if (direction === 'next') {
+    if (!active) return null;
+    if (active.stepIdx >= steps.length - 1) return null;
+    targetIdx = active.stepIdx + 1;
+  } else {
+    if (!active) {
+      // Past the end of the workout -> jump back to the last step
+      targetIdx = steps.length - 1;
+    } else if (active.stepIdx > 0) {
+      targetIdx = active.stepIdx - 1;
+    } else {
+      // On step 0: restart step 0
+      targetIdx = 0;
+    }
+  }
+
+  return {
+    offsetSec: starts[targetIdx] - elapsedActiveSec,
+    targetStepIdx: targetIdx,
+  };
+}
+
+/**
+ * Flattens an ordered queue of workouts (e.g., Warmup -> Main -> Cooldown) into
+ * a single continuous stacked Workout while annotating each step with its source class.
+ */
+export function buildStackedWorkout(workouts: Workout[]): Workout {
+  const valid = workouts.filter((w) => w && Array.isArray(w.steps) && w.steps.length > 0);
+  if (valid.length === 0) {
+    throw new Error('Add at least one structured workout to start a stack.');
+  }
+  if (valid.length === 1) {
+    const only = valid[0];
+    return {
+      ...only,
+      steps: only.steps.map((st) => ({
+        ...st,
+        classTitle: only.name,
+        classIndex: 0,
+        classTotal: 1,
+      })),
+    };
+  }
+
+  const totalClasses = valid.length;
+  const flattened: WorkoutStep[] = [];
+  for (let ci = 0; ci < valid.length; ci++) {
+    const wk = valid[ci];
+    for (const st of wk.steps) {
+      flattened.push({
+        ...st,
+        classTitle: wk.name,
+        classIndex: ci,
+        classTotal: totalClasses,
+      });
+    }
+  }
+
+  const totalMin = Math.round(flattened.reduce((s, st) => s + st.durationSec, 0) / 60);
+  const joinedNames = valid.map((w) => w.name).join(' → ');
+  return {
+    id: `stack-${valid.map((w) => w.id).join('__')}`,
+    name: `Stack (${totalMin}m): ${joinedNames}`,
+    description: `${totalClasses} stacked classes: ${joinedNames}`,
+    category: 'custom',
+    steps: flattened,
+  };
+}
+
+/** Extracts ordered unique class names from a workout's steps if stacked. */
+export function getStackedClassNames(steps: WorkoutStep[] | undefined): string[] {
+  if (!steps || steps.length === 0) return [];
+  const names: string[] = [];
+  for (const st of steps) {
+    if (st.classTitle && names[names.length - 1] !== st.classTitle) {
+      names.push(st.classTitle);
+    }
+  }
+  return names.length > 1 ? names : [];
+}
 
 export const WORKOUT_CATEGORY_LABELS: Record<WorkoutCategory, string> = {
   free: 'Free Ride',

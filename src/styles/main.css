@@ -1665,3 +1665,285 @@ a:hover {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* Priority #2: In-Ride Workout Ergonomics & Class Stacking */
+.hud-wk-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(244, 241, 234, 0.1);
+}
+
+.hud-wk-upnext {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.hud-wk-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hud-wk-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 6px 10px;
+  font-size: 13px;
+  font-weight: 700;
+  border-radius: 9px;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.hud-wk-bias-badge {
+  border: 1px solid rgba(232, 140, 48, 0.45);
+  cursor: pointer;
+}
+
+.stack-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.stack-quick-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+
+.stack-quick-name {
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stack-bar {
+  margin-top: 12px;
+  padding: 12px;
+  background: linear-gradient(180deg, rgba(232, 140, 48, 0.08), rgba(15, 20, 25, 0.72));
+  border: 1px solid rgba(232, 140, 48, 0.35);
+  border-radius: 10px;
+}
+
+.stack-bar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.stack-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stack-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
+.stack-chip-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+}
+
+.stack-mini-btn {
+  min-width: 30px;
+  padding: 4px 7px;
+}
+
+/* Priority #3: Collapsible HUD, Scenic Mode, Live Averages & Live PR Pacemaker */
+.hud-metrics-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.hud-metric-avg {
+  font-size: 10px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  min-height: 13px;
+}
+
+.hud-avg-readout {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.hud-pr-pace-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(14, 20, 26, 0.84);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+
+.hud-pr-pace-pill.ahead {
+  border-color: rgba(52, 168, 110, 0.65);
+  background: rgba(20, 48, 36, 0.85);
+  color: #6ee7b7;
+}
+
+.hud-pr-pace-pill.behind {
+  border-color: rgba(232, 140, 48, 0.6);
+  background: rgba(46, 30, 14, 0.85);
+  color: #fbbf24;
+}
+
+.hud-panel-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin-bottom: 5px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  cursor: pointer;
+  text-align: left;
+  touch-action: manipulation;
+}
+
+.hud-panel-toggle:hover {
+  color: var(--text);
+}
+
+.hud-panel-chevron {
+  transition: transform 140ms ease;
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+.hud-collapsible.collapsed .hud-panel-body {
+  display: none !important;
+}
+
+.hud-collapsible.collapsed .hud-panel-toggle {
+  margin-bottom: 0;
+}
+
+.hud-collapsible.collapsed .hud-panel-chevron {
+  transform: rotate(-90deg);
+}
+
+.hud-collapsible.collapsed {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.hud-scenic-bar {
+  display: none;
+  justify-content: center;
+  width: 100%;
+}
+
+.hud-scenic-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 14px;
+}
+
+.ride-stage.hud-scenic-mode .hud-scenic-bar {
+  display: flex;
+}
+
+.ride-stage.hud-scenic-mode .hud-top,
+.ride-stage.hud-scenic-mode .hud-bottom-stack {
+  display: none !important;
+}
+
+/* Priority #4: Scrubbable Telemetry Crosshairs, Interval Splits & Longitudinal Trends */
+.telemetry-scrub-svg {
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.telemetry-scrub-readout {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 9px 13px;
+  margin-bottom: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 12.5px;
+  min-height: 40px;
+}
+
+.telemetry-scrub-readout.active {
+  border-color: var(--accent);
+  background: linear-gradient(90deg, rgba(232, 140, 48, 0.12), var(--surface-2));
+}
+
+.scrub-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.interval-splits-table td,
+.interval-splits-table th {
+  padding: 8px 9px;
+  font-size: 12.5px;
+}
+
+.trend-svg {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px;
+}
+
+@media (max-width: 780px) {
+  .stack-quick-grid {
+    grid-template-columns: 1fr;
+  }
+}

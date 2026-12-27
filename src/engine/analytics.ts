@@ -1,6 +1,8 @@
-import { Ride, RideSample, RideSummary, RideTotals, Route } from '../types';
+import { PowerZoneBand, Profile, Ride, RideSample, RideSummary, RideTotals, Route, WorkoutStep } from '../types';
 import { isDemoRide } from './ghost';
 import { localDayKey } from '../data/presets';
+import { getPowerZone, startOfWeekMonday } from './zones';
+import { getEffectiveStepTargetWatts } from './workoutSteps';
 
 /** Peloton-style standard duration PR buckets in minutes. */
 export const STANDARD_PR_DURATIONS_MIN = [10, 15, 20, 30, 45, 60] as const;
@@ -563,4 +565,438 @@ export function buildMonthlyCalendar(
     totalOutputKj: Number(totalOutputKj.toFixed(1)),
     totalDistanceM,
   };
+}
+
+/* ========================= PRIORITY #2–4 ANALYTICS ========================= */
+
+/**
+ * Returns true if `powerW` is within the active step's target power zone OR within ±10% of `targetW`.
+ */
+export function isPowerInStepTarget(
+  powerW: number,
+  targetW: number,
+  ftpW: number,
+  customBands?: PowerZoneBand[]
+): boolean {
+  if (!Number.isFinite(targetW) || targetW <= 0 || !Number.isFinite(powerW)) return false;
+  const p = Math.max(0, powerW);
+  if (p >= targetW * 0.9 && p <= targetW * 1.1) return true;
+  const actualZone = getPowerZone(p, ftpW, customBands);
+  const targetZone = getPowerZone(targetW, ftpW, customBands);
+  return actualZone.zone === targetZone.zone;
+}
+
+/** Computes whole-percent adherence (0..100), or null if no structured seconds were evaluated. */
+export function computeWorkoutAdherencePct(inZoneSec: number, targetSec: number): number | null {
+  if (!Number.isFinite(targetSec) || targetSec <= 0) return null;
+  const clamped = Math.max(0, Math.min(targetSec, inZoneSec));
+  return Math.round((clamped / targetSec) * 100);
+}
+
+export interface LiveSessionAverages {
+  avgPowerW: number;
+  avgCadenceRpm: number;
+  avgResistancePct: number | null;
+  projectedTotalKj: number | null;
+}
+
+/**
+ * Computes live running session averages and projected total kJ for timed rides.
+ */
+export function computeLiveSessionAverages(opts: {
+  sampleCount: number;
+  sumPowerW: number;
+  sumCadenceRpm: number;
+  sumResistancePct: number;
+  resistanceCount: number;
+  elapsedActiveSec: number;
+  totalOutputKj: number;
+  targetDurationSec: number | null;
+}): LiveSessionAverages {
+  const n = Math.max(0, opts.sampleCount);
+  const avgPowerW = n > 0 ? Math.round(opts.sumPowerW / n) : 0;
+  const avgCadenceRpm = n > 0 ? Math.round(opts.sumCadenceRpm / n) : 0;
+  const avgResistancePct =
+    opts.resistanceCount > 0 ? Math.round(opts.sumResistancePct / opts.resistanceCount) : null;
+
+  let projectedTotalKj: number | null = null;
+  if (
+    opts.targetDurationSec != null &&
+    opts.targetDurationSec > 0 &&
+    opts.elapsedActiveSec >= 10
+  ) {
+    if (opts.elapsedActiveSec >= opts.targetDurationSec) {
+      projectedTotalKj = Math.round(opts.totalOutputKj);
+    } else {
+      const rateKjPerSec = opts.totalOutputKj / opts.elapsedActiveSec;
+      projectedTotalKj = Math.round(rateKjPerSec * opts.targetDurationSec);
+    }
+  }
+
+  return {
+    avgPowerW,
+    avgCadenceRpm,
+    avgResistancePct,
+    projectedTotalKj,
+  };
+}
+
+/**
+ * Matches a timed ride or structured workout duration (seconds) to a standard
+ * Peloton PR duration bucket (10, 15, 20, 30, 45, 60 min), allowing ±30s tolerance.
+ */
+export function matchStandardPrDurationMin(
+  targetDurationSec: number | null | undefined
+): StandardPrMinutes | null {
+  if (targetDurationSec == null || !Number.isFinite(targetDurationSec) || targetDurationSec <= 0) {
+    return null;
+  }
+  for (const mins of STANDARD_PR_DURATIONS_MIN) {
+    const bucketSec = mins * 60;
+    if (Math.abs(targetDurationSec - bucketSec) <= 30) {
+      return mins;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts the exact second-by-second cumulative kJ curve (length = windowSec + 1, index 0 = 0 kJ)
+ * for the best rolling `durationMin`-minute window inside a PR ride's 1 Hz samples.
+ */
+export function buildPrCumulativeKjCurve(
+  samples: Pick<RideSample, 'power'>[],
+  durationMin: StandardPrMinutes
+): number[] | null {
+  const win = durationMin * 60;
+  const n = samples.length;
+  if (n < win - DURATION_PR_TOLERANCE_SEC) return null;
+
+  const prefix = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    prefix[i + 1] = prefix[i] + Math.max(0, samples[i].power);
+  }
+
+  let bestStart = 0;
+  let bestLen = Math.min(n, win);
+  if (n >= win) {
+    let bestJ = -1;
+    for (let i = win; i <= n; i++) {
+      const wJ = prefix[i] - prefix[i - win];
+      if (wJ > bestJ) {
+        bestJ = wJ;
+        bestStart = i - win;
+      }
+    }
+    bestLen = win;
+  }
+
+  const curve: number[] = new Array(win + 1);
+  const baseJ = prefix[bestStart];
+  for (let s = 0; s <= win; s++) {
+    const idx = Math.min(bestStart + s, bestStart + bestLen);
+    curve[s] = Number(((prefix[idx] - baseJ) / 1000).toFixed(2));
+  }
+  return curve;
+}
+
+export interface LivePrPaceStatus {
+  prMinutes: StandardPrMinutes;
+  expectedKj: number;
+  currentKj: number;
+  deltaKj: number;
+  ahead: boolean;
+  label: string;
+}
+
+/**
+ * Computes the live PR pacemaker delta (±kJ) against a profile's existing standard duration PR.
+ * Uses exact cumulative kJ from the PR ride's best window when available, otherwise interpolates
+ * proportionally to elapsed time.
+ */
+export function computeLivePrPaceDelta(opts: {
+  elapsedSec: number;
+  currentOutputKj: number;
+  prMinutes: StandardPrMinutes;
+  prOutputKj: number;
+  prCumulativeKj?: number[] | null;
+}): LivePrPaceStatus {
+  const totalSec = opts.prMinutes * 60;
+  const t = Math.max(0, Math.min(totalSec, opts.elapsedSec));
+  let expectedKj: number;
+
+  if (opts.prCumulativeKj && opts.prCumulativeKj.length >= 2) {
+    const maxIdx = opts.prCumulativeKj.length - 1;
+    const pos = Math.min(maxIdx, t);
+    const lo = Math.floor(pos);
+    const hi = Math.min(maxIdx, lo + 1);
+    const frac = pos - lo;
+    expectedKj = opts.prCumulativeKj[lo] + (opts.prCumulativeKj[hi] - opts.prCumulativeKj[lo]) * frac;
+  } else {
+    expectedKj = opts.prOutputKj * (t / totalSec);
+  }
+
+  const deltaKj = Number((opts.currentOutputKj - expectedKj).toFixed(1));
+  const roundedDelta = Math.round(deltaKj);
+  const ahead = deltaKj >= 0;
+
+  let label: string;
+  if (Math.abs(deltaKj) < 0.5) {
+    label = `On pace with ${opts.prMinutes}m PR`;
+  } else if (deltaKj > 0) {
+    const valStr = Math.abs(deltaKj) < 10 ? deltaKj.toFixed(1) : String(roundedDelta);
+    label = `+${valStr} kJ ahead of ${opts.prMinutes}m PR`;
+  } else {
+    const absD = Math.abs(deltaKj);
+    const valStr = absD < 10 ? absD.toFixed(1) : String(Math.abs(roundedDelta));
+    label = `-${valStr} kJ behind ${opts.prMinutes}m PR`;
+  }
+
+  return {
+    prMinutes: opts.prMinutes,
+    expectedKj: Number(expectedKj.toFixed(1)),
+    currentKj: Number(opts.currentOutputKj.toFixed(1)),
+    deltaKj,
+    ahead,
+    label,
+  };
+}
+
+export interface IntervalSplitRow {
+  stepIndex: number;
+  label: string;
+  classTitle?: string;
+  plannedDurationSec: number;
+  actualDurationSec: number;
+  targetW: number;
+  actualAvgW: number;
+  deltaW: number;
+  avgCadenceRpm: number;
+  avgHrBpm: number | null;
+  adherencePct: number;
+  skipped: boolean;
+}
+
+/**
+ * Computes per-interval Target vs. Actual splits for a structured workout ride.
+ * Uses sample-level `workoutStepIdx` / `workoutTargetW` when present (so step skips, repeats,
+ * and live intensity bias adjustments are reflected accurately), and falls back cleanly to
+ * cumulative step timestamps for legacy recorded rides.
+ */
+export function computeIntervalSplits(
+  samples: RideSample[],
+  steps: WorkoutStep[],
+  ftpW: number,
+  customBands?: PowerZoneBand[],
+  defaultBiasPct = 100
+): IntervalSplitRow[] {
+  if (!steps || steps.length === 0) return [];
+
+  const hasTaggedSteps = samples.some((s) => typeof s.workoutStepIdx === 'number');
+  const buckets: RideSample[][] = steps.map(() => []);
+
+  if (hasTaggedSteps) {
+    for (const s of samples) {
+      if (
+        typeof s.workoutStepIdx === 'number' &&
+        s.workoutStepIdx >= 0 &&
+        s.workoutStepIdx < steps.length
+      ) {
+        buckets[s.workoutStepIdx].push(s);
+      }
+    }
+  } else {
+    // Legacy ride fallback: map sample timestamps against sequential step boundaries
+    const starts: number[] = [];
+    let accum = 0;
+    for (const st of steps) {
+      starts.push(accum);
+      accum += Math.max(0, st.durationSec);
+    }
+    for (const s of samples) {
+      for (let i = 0; i < steps.length; i++) {
+        if (s.t >= starts[i] && s.t < starts[i] + steps[i].durationSec) {
+          buckets[i].push(s);
+          break;
+        }
+      }
+    }
+  }
+
+  return steps.map((step, idx) => {
+    const group = buckets[idx];
+    const baseTargetW = getEffectiveStepTargetWatts(step, ftpW, defaultBiasPct);
+    if (group.length === 0) {
+      return {
+        stepIndex: idx,
+        label: step.label,
+        ...(step.classTitle ? { classTitle: step.classTitle } : {}),
+        plannedDurationSec: step.durationSec,
+        actualDurationSec: 0,
+        targetW: baseTargetW,
+        actualAvgW: 0,
+        deltaW: -baseTargetW,
+        avgCadenceRpm: 0,
+        avgHrBpm: null,
+        adherencePct: 0,
+        skipped: true,
+      };
+    }
+
+    let sumPower = 0;
+    let sumCad = 0;
+    let sumHr = 0;
+    let hrCount = 0;
+    let sumTarget = 0;
+    let inZoneCount = 0;
+
+    for (const s of group) {
+      const sampleTargetW =
+        typeof s.workoutTargetW === 'number' && s.workoutTargetW > 0 ? s.workoutTargetW : baseTargetW;
+      sumPower += s.power;
+      sumCad += s.cadence;
+      sumTarget += sampleTargetW;
+      if (s.hr != null && s.hr > 0) {
+        sumHr += s.hr;
+        hrCount++;
+      }
+      if (isPowerInStepTarget(s.power, sampleTargetW, ftpW, customBands)) {
+        inZoneCount++;
+      }
+    }
+
+    const n = group.length;
+    const targetW = Math.round(sumTarget / n);
+    const actualAvgW = Math.round(sumPower / n);
+    const avgCadenceRpm = Math.round(sumCad / n);
+    const avgHrBpm = hrCount > 0 ? Math.round(sumHr / hrCount) : null;
+    const adherencePct = Math.round((inZoneCount / n) * 100);
+
+    return {
+      stepIndex: idx,
+      label: step.label,
+      ...(step.classTitle ? { classTitle: step.classTitle } : {}),
+      plannedDurationSec: step.durationSec,
+      actualDurationSec: n,
+      targetW,
+      actualAvgW,
+      deltaW: actualAvgW - targetW,
+      avgCadenceRpm,
+      avgHrBpm,
+      adherencePct,
+      skipped: false,
+    };
+  });
+}
+
+export interface WeeklyTrendPoint {
+  weekStartIso: string; // YYYY-MM-DD (Monday)
+  weekLabel: string;    // e.g. "Oct 12"
+  rideCount: number;
+  totalOutputKj: number;
+  totalTss: number;
+  totalMinutes: number;
+  ftpW: number;
+}
+
+/**
+ * Estimates or retrieves TSS for a RideSummary without requiring its full 1 Hz samples.
+ */
+export function getRideSummaryTss(
+  ride: Pick<RideTotals, 'durationSec' | 'avgPowerW' | 'tss' | 'normalizedPowerW' | 'ftpW'>,
+  fallbackFtpW: number
+): number {
+  if (typeof ride.tss === 'number' && Number.isFinite(ride.tss) && ride.tss >= 0) {
+    return Math.round(ride.tss);
+  }
+  const ftp = Math.max(50, ride.ftpW ?? fallbackFtpW);
+  const np = ride.normalizedPowerW && ride.normalizedPowerW > 0 ? ride.normalizedPowerW : ride.avgPowerW;
+  const intensityFactor = computeIntensityFactor(np, ftp);
+  return computeTss(ride.durationSec, np, intensityFactor, ftp);
+}
+
+/**
+ * Aggregates weekly Total Output (kJ), weekly TSS, ride count, and FTP progression
+ * over the last `weeksCount` weeks (default 12, clamped 4..24) ending with the current week.
+ */
+export function computeWeeklyTrends(
+  rides: RideTotals[],
+  profile: Pick<Profile, 'id' | 'ftpW' | 'ftpHistory'>,
+  weeksCount = 12,
+  now = new Date()
+): WeeklyTrendPoint[] {
+  const count = Math.max(4, Math.min(24, Math.round(weeksCount)));
+  const currentMonday = startOfWeekMonday(now);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const toIsoDay = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+  const profileRides = rides.filter((r) => r.profileId === profile.id);
+
+  // Build chronological FTP timeline from profile.ftpHistory and ride.ftpW records
+  const ftpEvents: Array<{ ms: number; ftpW: number }> = [];
+  if (Array.isArray(profile.ftpHistory)) {
+    for (const entry of profile.ftpHistory) {
+      const ms = new Date(entry.date).getTime();
+      if (Number.isFinite(ms) && entry.ftpW >= 40) {
+        ftpEvents.push({ ms, ftpW: Math.round(entry.ftpW) });
+      }
+    }
+  }
+  for (const r of profileRides) {
+    if (typeof r.ftpW === 'number' && r.ftpW >= 40) {
+      const ms = new Date(r.startTime).getTime();
+      if (Number.isFinite(ms)) {
+        ftpEvents.push({ ms, ftpW: Math.round(r.ftpW) });
+      }
+    }
+  }
+  ftpEvents.sort((a, b) => a.ms - b.ms);
+
+  const points: WeeklyTrendPoint[] = [];
+  let carriedFtp = ftpEvents.length > 0 ? ftpEvents[0].ftpW : Math.round(profile.ftpW);
+
+  for (let offset = count - 1; offset >= 0; offset--) {
+    const wkStart = new Date(currentMonday);
+    wkStart.setDate(wkStart.getDate() - offset * 7);
+    const wkEnd = new Date(wkStart);
+    wkEnd.setDate(wkEnd.getDate() + 7);
+
+    const startMs = wkStart.getTime();
+    const endMs = wkEnd.getTime();
+
+    // Advance FTP through any FTP events up to the end of this week
+    for (const ev of ftpEvents) {
+      if (ev.ms < endMs) carriedFtp = ev.ftpW;
+    }
+    const isCurrentWeek = offset === 0;
+    const weekFtpW = isCurrentWeek ? Math.round(profile.ftpW) : carriedFtp;
+
+    let rideCount = 0;
+    let totalKj = 0;
+    let totalTss = 0;
+    let totalSec = 0;
+
+    for (const r of profileRides) {
+      const t = new Date(r.startTime).getTime();
+      if (t >= startMs && t < endMs) {
+        rideCount++;
+        totalKj += getRideOutputKj(r);
+        totalTss += getRideSummaryTss(r, weekFtpW);
+        totalSec += r.durationSec;
+      }
+    }
+
+    const weekLabel = wkStart.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    points.push({
+      weekStartIso: toIsoDay(wkStart),
+      weekLabel,
+      rideCount,
+      totalOutputKj: Number(totalKj.toFixed(1)),
+      totalTss: Math.round(totalTss),
+      totalMinutes: Math.round(totalSec / 60),
+      ftpW: weekFtpW,
+    });
+  }
+
+  return points;
 }

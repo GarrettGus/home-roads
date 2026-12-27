@@ -27,6 +27,11 @@ export interface HRZoneBand {
   color: string;
 }
 
+export interface FtpHistoryEntry {
+  date: string; // ISO timestamp or YYYY-MM-DD
+  ftpW: number;
+}
+
 export interface Profile {
   id: string;
   name: string;
@@ -41,6 +46,8 @@ export interface Profile {
   avatarColor: string;
   powerZones?: PowerZoneBand[];
   requireParentStart?: boolean;
+  /** Optional chronological log of FTP changes for longitudinal progression charts. */
+  ftpHistory?: FtpHistoryEntry[];
 }
 
 export interface RoutePoint {
@@ -185,6 +192,10 @@ export interface RideSample {
   lon: number;
   elevationM: number;
   gradePct: number;
+  /** Optional active structured workout step index at this sample (for accurate post-skip splits). */
+  workoutStepIdx?: number;
+  /** Optional effective (bias-scaled) workout target watts at this sample. */
+  workoutTargetW?: number;
 }
 
 export interface Ride {
@@ -220,6 +231,24 @@ export interface Ride {
   loopRoute?: boolean;
   /** Elapsed active seconds at completion of Lap 1 (single-lap split for looped rides). */
   firstLapDurationSec?: number;
+  /** Structured workout adherence score (% of active step seconds within target zone or ±10% watts). */
+  workoutAdherencePct?: number;
+  /** Seconds spent within target power zone / ±10% watts during a structured workout. */
+  workoutInZoneSec?: number;
+  /** Total active structured workout seconds evaluated for adherence. */
+  workoutTargetSec?: number;
+  /** Snapshot of structured workout steps executed (supports stacked & edited workouts in post-ride splits). */
+  workoutSteps?: WorkoutStep[];
+  /** Final/active workout intensity bias % if adjusted from 100%. */
+  workoutBiasPct?: number;
+  /** Ordered names of classes when ridden as a Workout Stack. */
+  stackedWorkoutNames?: string[];
+  /** Profile FTP (W) recorded at the time of this ride (for longitudinal FTP & TSS trends). */
+  ftpW?: number;
+  /** Persisted Normalized Power (W) for fast summary analytics. */
+  normalizedPowerW?: number;
+  /** Persisted Training Stress Score (TSS) for fast multi-week trend charts. */
+  tss?: number;
 }
 
 /** Everything about a ride except its 1 Hz recording. */
@@ -234,6 +263,12 @@ export interface WorkoutStep {
   targetFtpPct: number;      // e.g. 0.75 for 75% FTP
   cadenceTarget?: number;    // optional rpm
   isFtpTestBlock?: boolean;
+  /** Set when steps come from a stacked multi-class workout. */
+  classTitle?: string;
+  /** 0-based index of the source class in a stacked workout. */
+  classIndex?: number;
+  /** Total number of classes in a stacked workout. */
+  classTotal?: number;
 }
 
 export type WorkoutCategory =
@@ -330,6 +365,10 @@ export interface AppSettings {
   cameraMode: CameraMode;
   difficultyPct: number;
   hudOnlyMode?: boolean;
+  /** Minimalist scenic HUD mode during 3D rides (persisted preference). */
+  hudScenicMode?: boolean;
+  /** IDs of individually collapsed HUD panels (persisted preference). */
+  hudCollapsedPanels?: string[];
   audioCues?: AudioCueSettings;
 }
 

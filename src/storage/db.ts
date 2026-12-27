@@ -7,6 +7,7 @@ import {
   Route,
   WorldBake,
   Workout,
+  WorkoutStep,
 } from '../types';
 import { buildPresetRoutes, DEFAULT_PROFILES, DEFAULT_WORKOUTS } from '../data/presets';
 
@@ -34,6 +35,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cameraMode: 'chase',
   difficultyPct: 100,
   hudOnlyMode: false,
+  hudScenicMode: false,
+  hudCollapsedPanels: [],
   audioCues: {
     muted: false,
     volume: 0.65,
@@ -71,6 +74,7 @@ function cloneSettings(settings: AppSettings): AppSettings {
     ...DEFAULT_SETTINGS,
     ...settings,
     favoriteRouteIds: Array.isArray(settings.favoriteRouteIds) ? [...settings.favoriteRouteIds] : [],
+    hudCollapsedPanels: Array.isArray(settings.hudCollapsedPanels) ? [...settings.hudCollapsedPanels] : [],
     audioCues: {
       ...DEFAULT_SETTINGS.audioCues!,
       ...(settings.audioCues || {}),
@@ -292,6 +296,14 @@ export interface ActiveRideCheckpoint {
   targetDurationSec?: number | null;
   loopRoute?: boolean;
   firstLapDurationSec?: number | null;
+  /** Workout timeline offset in seconds created by Step Skip / Prev controls. */
+  workoutOffsetSec?: number;
+  /** Live workout intensity bias % (70..130). */
+  workoutBiasPct?: number;
+  /** Snapshot of workout name & steps (preserves stacked classes across crash recovery). */
+  workoutName?: string | null;
+  workoutSteps?: WorkoutStep[];
+  stackedWorkoutNames?: string[];
 }
 
 /** What one running ride has stored so far. Every started or resumed ride needs its own. */
@@ -361,7 +373,12 @@ function isActiveRideCheckpoint(value: unknown): value is ActiveRideCheckpoint {
     (cp.loopRoute === undefined || typeof cp.loopRoute === 'boolean') &&
     (cp.firstLapDurationSec === undefined ||
       cp.firstLapDurationSec === null ||
-      typeof cp.firstLapDurationSec === 'number')
+      typeof cp.firstLapDurationSec === 'number') &&
+    (cp.workoutOffsetSec === undefined || typeof cp.workoutOffsetSec === 'number') &&
+    (cp.workoutBiasPct === undefined || typeof cp.workoutBiasPct === 'number') &&
+    (cp.workoutName === undefined || cp.workoutName === null || typeof cp.workoutName === 'string') &&
+    (cp.workoutSteps === undefined || Array.isArray(cp.workoutSteps)) &&
+    (cp.stackedWorkoutNames === undefined || Array.isArray(cp.stackedWorkoutNames))
   );
 }
 
@@ -705,6 +722,7 @@ class LocalStore {
     return {
       ...DEFAULT_SETTINGS,
       ...(stored || {}),
+      hudCollapsedPanels: Array.isArray(stored?.hudCollapsedPanels) ? [...stored.hudCollapsedPanels] : [],
       audioCues: {
         ...DEFAULT_SETTINGS.audioCues!,
         ...(stored?.audioCues || {}),

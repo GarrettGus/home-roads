@@ -39,6 +39,7 @@ import {
 } from './world/baker';
 import { preparedCinematicWorld } from './world/cinematic/assets';
 import {
+  buildStackedWorkout,
   filterWorkouts,
   getWorkoutDurationSec,
   parseCustomWorkoutSteps,
@@ -55,11 +56,15 @@ import { shouldDefaultLoopRoute } from './engine/physics';
 import { pickGhostRide } from './engine/ghost';
 import {
   buildMonthlyCalendar,
+  buildPrCumulativeKjCurve,
+  computeIntervalSplits,
   computeProfilePrs,
   computeRideAnalytics,
+  computeWeeklyTrends,
   detectNewRidePrs,
   getPrBadgesForRide,
   getRideOutputKj,
+  matchStandardPrDurationMin,
   NewPrAchievement,
   STANDARD_PR_DURATIONS_MIN,
 } from './engine/analytics';
@@ -97,7 +102,7 @@ import {
   getPowerZone,
 } from './engine/zones';
 import { BADGE_DEFINITIONS, computeStreakDays, DEFAULT_WORKOUTS } from './data/presets';
-import { RideController, RideFinishResult } from './ui/rideController';
+import { PrPaceReference, RideController, RideFinishResult } from './ui/rideController';
 import {
   MAP_REGIONS,
   MapRouteDrawer,
@@ -119,9 +124,12 @@ import {
 } from './ui/format';
 import {
   buildElevationTelemetrySvg,
+  buildLongitudinalTrendSvg,
   buildMetricTelemetrySvg,
   buildPowerTelemetrySvg,
   buildWorkoutProfileSvg,
+  LongitudinalTrendMetric,
+  wireTelemetryCrosshairs,
 } from './ui/charts';
 
 type TabId = 'routes' | 'preride' | 'weekly' | 'workouts' | 'profiles';
@@ -162,6 +170,9 @@ class HomeRoadsApp {
 
   private selectedRouteId = 'st-anthony-commute';
   private selectedWorkoutId = 'free-ride';
+  private workoutStackIds: string[] = [];
+  private trendMetric: LongitudinalTrendMetric = 'kj';
+  private trendWeeks: 8 | 12 = 12;
   private freeRideTargetMin = 0; // 0 = open (no countdown timer)
   private loopRouteOverride: boolean | null = null;
   private ghostConfig: GhostConfig = {
@@ -590,7 +601,102 @@ class HomeRoadsApp {
     this.render();
   }
 
-  private async launchRide(resume?: ActiveRideCheckpoint, parentApproved = false): Promise<void> {
+  private getStackedWorkouts(): Workout[] {
+    return this.workoutStackIds
+      .map((id) => this.workouts.find((w) => w.id === id))
+      .filter((w): w is Workout => Boolean(w && w.steps.length > 0));
+  }
+
+  private addToWorkoutStack(workoutId: string): void {
+    const wk = this.workouts.find((w) => w.id === workoutId);
+    if (!wk || wk.steps.length === 0) {
+      this.toast('Pick a structured workout to add to a class stack.');
+      return;
+    }
+    this.workoutStackIds.push(wk.id);
+    this.toast(`Added "${wk.name}" to your class stack (${this.workoutStackIds.length} queued).`);
+    this.render();
+  }
+
+  private renderWorkoutStackBarHtml(): string {
+    const stacked = this.getStackedWorkouts();
+    if (stacked.length === 0) return '';
+    const totalSec = stacked.reduce((s, w) => s + getWorkoutDurationSec(w), 0);
+    return `
+      <div class="stack-bar" id="workout-stack-bar">
+        <div class="stack-bar-header">
+          <div>
+            <strong>Class Stack (${stacked.length} ${stacked.length === 1 ? 'class' : 'classes'})</strong>
+            <span class="mono muted" style="margin-left:8px;">Total ${formatDuration(totalSec)}</span>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="stack-clear-btn">Clear</button>
+            <button class="btn btn-sm btn-primary" id="start-stack-btn">Start Stack →</button>
+          </div>
+        </div>
+        <div class="stack-items">
+          ${stacked
+            .map(
+              (w, idx) => `
+              <div class="stack-chip">
+                <span class="mono muted">${idx + 1}.</span>
+                <strong>${escapeHtml(w.name)}</strong>
+                <span class="mono muted">${formatDuration(getWorkoutDurationSec(w))}</span>
+                <div class="stack-chip-actions">
+                  <button type="button" class="btn btn-sm stack-mini-btn" data-stack-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="Move earlier">↑</button>
+                  <button type="button" class="btn btn-sm stack-mini-btn" data-stack-down="${idx}" ${idx === stacked.length - 1 ? 'disabled' : ''} title="Move later">↓</button>
+                  <button type="button" class="btn btn-sm btn-danger stack-mini-btn" data-stack-remove="${idx}" title="Remove from stack">✕</button>
+                </div>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  private wireWorkoutStackBarEvents(shell: Element): void {
+    shell.querySelector('#stack-clear-btn')?.addEventListener('click', () => {
+      this.workoutStackIds = [];
+      this.render();
+    });
+    shell.querySelector('#start-stack-btn')?.addEventListener('click', () => {
+      void this.launchRide(undefined, false, true);
+    });
+    shell.querySelectorAll('[data-stack-up]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number((btn as HTMLElement).dataset.stackUp);
+        if (idx <= 0 || idx >= this.workoutStackIds.length) return;
+        const [item] = this.workoutStackIds.splice(idx, 1);
+        this.workoutStackIds.splice(idx - 1, 0, item);
+        this.render();
+      });
+    });
+    shell.querySelectorAll('[data-stack-down]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number((btn as HTMLElement).dataset.stackDown);
+        if (idx < 0 || idx >= this.workoutStackIds.length - 1) return;
+        const [item] = this.workoutStackIds.splice(idx, 1);
+        this.workoutStackIds.splice(idx + 1, 0, item);
+        this.render();
+      });
+    });
+    shell.querySelectorAll('[data-stack-remove]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number((btn as HTMLElement).dataset.stackRemove);
+        if (idx < 0 || idx >= this.workoutStackIds.length) return;
+        this.workoutStackIds.splice(idx, 1);
+        this.render();
+      });
+    });
+  }
+
+  private async launchRide(
+    resume?: ActiveRideCheckpoint,
+    parentApproved = false,
+    useStack = false
+  ): Promise<void> {
     // Unlock Web Audio synchronously within the user gesture before any await
     this.rideController.unlockAudio();
 
@@ -608,9 +714,24 @@ class HomeRoadsApp {
       this.renderModal();
       return;
     }
-    const workout = resume?.workoutId
-      ? this.workouts.find((w) => w.id === resume.workoutId) || this.selectedWorkout
-      : this.selectedWorkout;
+
+    let workout: Workout;
+    if (resume?.workoutSteps && resume.workoutSteps.length > 0) {
+      workout = {
+        id: resume.workoutId || 'resumed-workout',
+        name: resume.workoutName || this.workouts.find((w) => w.id === resume.workoutId)?.name || 'Resumed Workout',
+        description: 'Resumed structured workout',
+        category: 'custom',
+        steps: resume.workoutSteps.map((s) => ({ ...s })),
+      };
+    } else if (resume?.workoutId) {
+      workout = this.workouts.find((w) => w.id === resume.workoutId) || this.selectedWorkout;
+    } else if (useStack && this.getStackedWorkouts().length > 0) {
+      workout = buildStackedWorkout(this.getStackedWorkouts());
+    } else {
+      workout = this.selectedWorkout;
+    }
+
     const activeWorkout = profile.kidMode ? this.workouts[0] : workout;
     const loopRoute =
       resume?.loopRoute !== undefined
@@ -633,8 +754,11 @@ class HomeRoadsApp {
       this.toast('Keeping your sensor connection active while it connects…');
     }
 
-    // Pick ghost source ride if enabled (null: steady pacer)
-    const loadGhost = async (): Promise<Ride | null> => {
+    // Pick ghost source ride + matching Duration PR pace curve if applicable
+    const prepareRideContext = async (): Promise<{
+      ghostSourceRide: Ride | null;
+      prPace: PrPaceReference | null;
+    }> => {
       let ghostSourceRide: Ride | null = null;
       if (this.ghostConfig.enabled) {
         if (this.rideIndexing) {
@@ -655,24 +779,58 @@ class HomeRoadsApp {
           console.warn('Could not read the ghost ride', err);
         }
       }
-      return ghostSourceRide;
+
+      let prPace: PrPaceReference | null = null;
+      if (!profile.kidMode) {
+        const effectiveTargetSec =
+          activeWorkout.steps.length > 0 ? getWorkoutDurationSec(activeWorkout) : targetDurationSec;
+        const matchedMin = matchStandardPrDurationMin(effectiveTargetSec);
+        if (matchedMin != null) {
+          const prs = computeProfilePrs(this.rides, this.routes, profile.id);
+          const prEntry = prs.durationPrs[matchedMin];
+          if (prEntry && prEntry.outputKj > 0) {
+            let cumulativeKj: number[] | null = null;
+            try {
+              const prRide = await localStore.getRide(prEntry.rideId);
+              if (prRide && prRide.samples.length > 0) {
+                cumulativeKj = buildPrCumulativeKjCurve(prRide.samples, matchedMin);
+              }
+            } catch {
+              // Fall back cleanly to proportional kJ pacing
+            }
+            prPace = {
+              minutes: matchedMin,
+              outputKj: prEntry.outputKj,
+              cumulativeKj,
+            };
+          }
+        }
+      }
+
+      return { ghostSourceRide, prPace };
     };
 
-    await this.openWorld(`ride:${resume?.startTime ?? ''}:${route.id}`, route, loadGhost, (bake, ghostSourceRide) => {
-      this.rideController.startRide({
-        profile,
-        route,
-        bake,
-        workout: activeWorkout,
-        ghost: this.ghostConfig,
-        ghostSourceRide,
-        settings: this.settings,
-        resumeCheckpoint: resume,
-        loopRoute,
-        targetDurationSec,
-        hudOnlyMode: Boolean(this.settings.hudOnlyMode),
-      });
-    });
+    await this.openWorld(
+      `ride:${resume?.startTime ?? ''}:${route.id}`,
+      route,
+      prepareRideContext,
+      (bake, ctx) => {
+        this.rideController.startRide({
+          profile,
+          route,
+          bake,
+          workout: activeWorkout,
+          ghost: this.ghostConfig,
+          ghostSourceRide: ctx.ghostSourceRide,
+          prPace: ctx.prPace,
+          settings: this.settings,
+          resumeCheckpoint: resume,
+          loopRoute,
+          targetDurationSec,
+          hudOnlyMode: Boolean(this.settings.hudOnlyMode),
+        });
+      }
+    );
   }
 
   private render(): void {
@@ -1149,14 +1307,41 @@ class HomeRoadsApp {
               ? `
               <div class="field">
                 <label for="pre-workout-select">Ride Mode / Structured Workout</label>
-                <select id="pre-workout-select" class="select">
+                <div class="btn-row" style="flex-wrap:nowrap;">
+                  <select id="pre-workout-select" class="select" style="flex:1;">
+                    ${this.workouts
+                      .map(
+                        (w) =>
+                          `<option value="${w.id}" ${w.id === this.selectedWorkoutId ? 'selected' : ''}>${escapeHtml(w.name)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                  <button type="button" class="btn btn-sm" id="pre-add-stack-btn" ${this.selectedWorkout.steps.length === 0 ? 'disabled' : ''} title="Add selected workout to your class stack">+ Stack</button>
+                </div>
+              </div>
+              <div class="card-subtle" style="margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                  <strong style="font-size:13px;">Class Stacking (Warmup → Main → Cooldown)</strong>
+                  <span class="muted" style="font-size:11px;">Tap + Stack to chain classes into one continuous ride</span>
+                </div>
+                <div class="stack-quick-grid">
                   ${this.workouts
+                    .filter((w) => w.steps.length > 0)
+                    .slice(0, 6)
                     .map(
-                      (w) =>
-                        `<option value="${w.id}" ${w.id === this.selectedWorkoutId ? 'selected' : ''}>${escapeHtml(w.name)}</option>`
+                      (w) => `
+                      <div class="stack-quick-card">
+                        <div style="min-width:0;">
+                          <div class="stack-quick-name">${escapeHtml(w.name)}</div>
+                          <div class="mono muted" style="font-size:11px;">${formatDuration(getWorkoutDurationSec(w))}</div>
+                        </div>
+                        <button type="button" class="btn btn-sm" data-add-stack="${w.id}">+ Stack</button>
+                      </div>
+                    `
                     )
                     .join('')}
-                </select>
+                </div>
+                ${this.renderWorkoutStackBarHtml()}
               </div>
               ${
                 this.selectedWorkout.steps.length === 0
@@ -1331,6 +1516,10 @@ class HomeRoadsApp {
     const prs = computeProfilePrs(this.rides, this.routes, p.id);
     const routePrList = Object.values(prs.routePrs);
     const cal = buildMonthlyCalendar(this.rides, p.id, this.calendarYear, this.calendarMonth);
+    const trends = computeWeeklyTrends(this.rides, p, this.trendWeeks);
+    const trendTotalRides = trends.reduce((s, wk) => s + wk.rideCount, 0);
+    const trendTotalKj = Math.round(trends.reduce((s, wk) => s + wk.totalOutputKj, 0));
+    const trendTotalTss = trends.reduce((s, wk) => s + wk.totalTss, 0);
     const selectedDayCell = this.selectedCalendarDate
       ? cal.cells.find((c) => c.dateKey === this.selectedCalendarDate) ?? null
       : null;
@@ -1419,6 +1608,29 @@ class HomeRoadsApp {
           <div class="stat-tile-value">${summary.avgPowerW} W</div>
           ${deltaHtml(summary.deltaAvgPowerW, 'W')}
         </div>
+      </div>
+
+      <div class="card" style="margin-bottom:20px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:12px;">
+          <div>
+            <h2 style="margin:0;">${this.trendWeeks}-Week Longitudinal Trends</h2>
+            <div class="muted" style="margin-top:2px;">
+              ${trendTotalRides} ${trendTotalRides === 1 ? 'ride' : 'rides'} · ${trendTotalKj} kJ · ${trendTotalTss} TSS · Current FTP ${p.ftpW} W
+            </div>
+          </div>
+          <div class="btn-row" style="gap:10px;">
+            <div class="filter-pills" role="group" aria-label="Trend metric">
+              <button class="filter-pill ${this.trendMetric === 'kj' ? 'active' : ''}" data-trend-metric="kj">Output (kJ)</button>
+              <button class="filter-pill ${this.trendMetric === 'tss' ? 'active' : ''}" data-trend-metric="tss">Weekly TSS</button>
+              <button class="filter-pill ${this.trendMetric === 'ftp' ? 'active' : ''}" data-trend-metric="ftp">FTP (W)</button>
+            </div>
+            <div class="filter-pills" role="group" aria-label="Trend window">
+              <button class="filter-pill ${this.trendWeeks === 8 ? 'active' : ''}" data-trend-weeks="8">8w</button>
+              <button class="filter-pill ${this.trendWeeks === 12 ? 'active' : ''}" data-trend-weeks="12">12w</button>
+            </div>
+          </div>
+        </div>
+        ${buildLongitudinalTrendSvg(trends, this.trendMetric)}
       </div>
 
       <div class="card" style="margin-bottom:20px;">
@@ -1563,6 +1775,7 @@ class HomeRoadsApp {
                       <td>
                         <strong>${escapeHtml(r.routeName)}</strong>
                         ${r.workoutName ? ` <span class="badge">${escapeHtml(r.workoutName)}</span>` : ''}
+                        ${r.workoutAdherencePct != null ? ` <span class="badge ${r.workoutAdherencePct >= 80 ? 'badge-sage' : r.workoutAdherencePct >= 60 ? 'badge-accent' : ''}">${r.workoutAdherencePct}% In-Zone</span>` : ''}
                         ${prBadges.length > 0 ? ` <span class="badge badge-accent">🏆 ${prBadges.length === 1 ? escapeHtml(prBadges[0]) : `${prBadges.length} PRs`}</span>` : ''}
                       </td>
                       <td class="mono">${formatDuration(r.durationSec)}</td>
@@ -1660,7 +1873,8 @@ class HomeRoadsApp {
                     </button>
                     ${
                       w.steps.length > 0
-                        ? `<button class="btn btn-sm" data-edit-workout="${w.id}">${isBuiltin ? 'Customize' : 'Edit'}</button>`
+                        ? `<button class="btn btn-sm" data-add-stack="${w.id}" title="Add to Class Stack">+ Stack</button>
+                           <button class="btn btn-sm" data-edit-workout="${w.id}">${isBuiltin ? 'Customize' : 'Edit'}</button>`
                         : ''
                     }
                     ${
@@ -1752,6 +1966,7 @@ class HomeRoadsApp {
         </div>
 
         <div class="workout-grid">${workoutCardsHtml}</div>
+        ${this.renderWorkoutStackBarHtml()}
       </div>
 
       <div class="split-layout">
@@ -2456,6 +2671,18 @@ class HomeRoadsApp {
         this.render();
       });
 
+      shell.querySelector('#pre-add-stack-btn')?.addEventListener('click', () => {
+        this.addToWorkoutStack(this.selectedWorkoutId);
+      });
+
+      shell.querySelectorAll('[data-add-stack]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.addToWorkoutStack((btn as HTMLElement).dataset.addStack || '');
+        });
+      });
+
+      this.wireWorkoutStackBarEvents(shell);
+
       shell.querySelector('#pre-free-duration-select')?.addEventListener('change', (e) => {
         this.freeRideTargetMin = Number((e.target as HTMLSelectElement).value) || 0;
       });
@@ -2546,6 +2773,20 @@ class HomeRoadsApp {
     if (this.activeTab === 'weekly') {
       shell.querySelector('#seed-sample-week-btn')?.addEventListener('click', async () => {
         await this.seedSampleWeek();
+      });
+
+      shell.querySelectorAll('[data-trend-metric]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.trendMetric = (btn as HTMLElement).dataset.trendMetric as LongitudinalTrendMetric;
+          this.render();
+        });
+      });
+
+      shell.querySelectorAll('[data-trend-weeks]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.trendWeeks = Number((btn as HTMLElement).dataset.trendWeeks) === 8 ? 8 : 12;
+          this.render();
+        });
       });
 
       // Monthly calendar navigation & day selection
@@ -2679,6 +2920,14 @@ class HomeRoadsApp {
           this.render();
         });
       });
+
+      shell.querySelectorAll('[data-add-stack]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.addToWorkoutStack((btn as HTMLElement).dataset.addStack || '');
+        });
+      });
+
+      this.wireWorkoutStackBarEvents(shell);
 
       shell.querySelectorAll('[data-edit-workout]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -2940,17 +3189,31 @@ class HomeRoadsApp {
       shell.querySelector('#save-profile-btn')?.addEventListener('click', async () => {
         const kidMode = (shell.querySelector('#prof-kid-mode') as HTMLInputElement).checked;
         const requireParentStart = (shell.querySelector('#prof-parent-start') as HTMLInputElement)?.checked ?? false;
+        const nextFtpW = Math.max(40, Number((shell.querySelector('#prof-ftp') as HTMLInputElement).value) || 200);
+        const prevHistory = Array.isArray(this.activeProfile.ftpHistory)
+          ? [...this.activeProfile.ftpHistory]
+          : [];
+        if (nextFtpW !== this.activeProfile.ftpW) {
+          if (prevHistory.length === 0) {
+            prevHistory.push({
+              date: new Date(Date.now() - 86400000).toISOString(),
+              ftpW: this.activeProfile.ftpW,
+            });
+          }
+          prevHistory.push({ date: new Date().toISOString(), ftpW: nextFtpW });
+        }
         const updated: Profile = {
           ...this.activeProfile,
           name: (shell.querySelector('#prof-name') as HTMLInputElement).value.trim() || this.activeProfile.name,
           units: (shell.querySelector('#prof-units') as HTMLSelectElement).value as Profile['units'],
           riderMassKg: Math.max(15, Number((shell.querySelector('#prof-rider-kg') as HTMLInputElement).value) || 80),
           bikeMassKg: Math.max(4, Number((shell.querySelector('#prof-bike-kg') as HTMLInputElement).value) || 9),
-          ftpW: Math.max(40, Number((shell.querySelector('#prof-ftp') as HTMLInputElement).value) || 200),
+          ftpW: nextFtpW,
           lthrBpm: Math.max(110, Number((shell.querySelector('#prof-lthr') as HTMLInputElement).value) || 190),
           cdaPreset: (shell.querySelector('#prof-cda') as HTMLSelectElement).value as CdAPreset,
           kidMode,
           requireParentStart,
+          ...(prevHistory.length > 0 ? { ftpHistory: prevHistory } : {}),
         };
         await localStore.saveProfile(updated);
         this.profiles = await localStore.getProfiles();
@@ -3668,6 +3931,28 @@ class HomeRoadsApp {
             }
 
             ${
+              !p.kidMode && ride.workoutAdherencePct != null
+                ? `
+                <div class="callout ${ride.workoutAdherencePct >= 80 ? 'callout-sage' : ''}" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
+                  <div>
+                    <strong>🎯 Target-Zone Adherence:</strong>
+                    <span class="mono" style="font-weight:800;margin-left:4px;">${ride.workoutAdherencePct}%</span>
+                    ${
+                      ride.workoutInZoneSec != null && ride.workoutTargetSec != null
+                        ? `<span class="muted" style="margin-left:6px;">(${formatDuration(ride.workoutInZoneSec)} / ${formatDuration(ride.workoutTargetSec)} in target zone)</span>`
+                        : ''
+                    }
+                  </div>
+                  <div class="btn-row">
+                    ${ride.workoutBiasPct && ride.workoutBiasPct !== 100 ? `<span class="badge badge-accent">Bias ${ride.workoutBiasPct}%</span>` : ''}
+                    ${ride.stackedWorkoutNames && ride.stackedWorkoutNames.length > 1 ? `<span class="badge badge-sky">${ride.stackedWorkoutNames.length} Stacked Classes</span>` : ''}
+                  </div>
+                </div>
+              `
+                : ''
+            }
+
+            ${
               suggestedFtpW
                 ? `
                 <div class="callout callout-sage" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
@@ -3704,6 +3989,24 @@ class HomeRoadsApp {
       const prBadges = getPrBadgesForRide(ride.id, prs);
       const powerZones = p.powerZones && p.powerZones.length > 0 ? p.powerZones : DEFAULT_POWER_ZONES;
       const totalPwSec = Object.values(ride.powerZoneSeconds || {}).reduce((a, b) => a + b, 0) || 1;
+      const rideSteps =
+        ride.workoutSteps && ride.workoutSteps.length > 0
+          ? ride.workoutSteps
+          : ride.workoutId
+          ? this.workouts.find((w) => w.id === ride.workoutId)?.steps ?? []
+          : [];
+      const intervalSplits =
+        rideSteps.length > 0
+          ? computeIntervalSplits(
+              ride.samples,
+              rideSteps,
+              ride.ftpW ?? p.ftpW,
+              p.powerZones,
+              ride.workoutBiasPct ?? 100
+            )
+          : [];
+      const defaultScrubHtml =
+        '<span class="muted">Hover or drag across any graph to scrub synchronized telemetry.</span>';
       const ridePzBars = powerZones
         .map((z) => {
           const sec = ride.powerZoneSeconds?.[z.zone] || 0;
@@ -3726,8 +4029,12 @@ class HomeRoadsApp {
                 <div class="route-region">${new Date(ride.startTime).toLocaleString()} · ${ride.samples.length} telemetry samples</div>
                 <h2 style="margin:2px 0 0;">${escapeHtml(ride.routeName)} ${ride.workoutName ? `<span class="badge">${escapeHtml(ride.workoutName)}</span>` : ''}</h2>
                 ${
-                  prBadges.length > 0
-                    ? `<div class="btn-row" style="margin-top:6px;">${prBadges.map((b) => `<span class="badge badge-accent">🏆 ${escapeHtml(b)}</span>`).join('')}</div>`
+                  prBadges.length > 0 || ride.workoutAdherencePct != null
+                    ? `<div class="btn-row" style="margin-top:6px;">
+                        ${ride.workoutAdherencePct != null ? `<span class="badge ${ride.workoutAdherencePct >= 80 ? 'badge-sage' : 'badge-accent'}">🎯 ${ride.workoutAdherencePct}% In-Zone</span>` : ''}
+                        ${ride.workoutBiasPct && ride.workoutBiasPct !== 100 ? `<span class="badge badge-accent">Bias ${ride.workoutBiasPct}%</span>` : ''}
+                        ${prBadges.map((b) => `<span class="badge badge-accent">🏆 ${escapeHtml(b)}</span>`).join('')}
+                      </div>`
                     : ''
                 }
               </div>
@@ -3757,12 +4064,16 @@ class HomeRoadsApp {
               </div>
             </div>
 
+            <div class="telemetry-scrub-readout mono" id="telemetry-scrub-readout" data-default-html="${escapeHtml(defaultScrubHtml)}">
+              ${defaultScrubHtml}
+            </div>
+
             <div class="telemetry-card">
               <div class="telemetry-card-head">
                 <strong>Power (W) · 7-Zone Shading</strong>
                 <span class="mono muted">Avg ${ride.avgPowerW} W · NP ${analytics.normalizedPowerW} W · Max ${ride.maxPowerW} W</span>
               </div>
-              ${buildPowerTelemetrySvg(ride.samples, p.ftpW, analytics.normalizedPowerW, p.powerZones)}
+              ${buildPowerTelemetrySvg(ride.samples, ride.ftpW ?? p.ftpW, analytics.normalizedPowerW, p.powerZones)}
             </div>
 
             <div class="grid-2" style="margin-bottom:14px;">
@@ -3772,6 +4083,7 @@ class HomeRoadsApp {
                   <span class="mono muted">Avg ${ride.avgCadenceRpm} rpm</span>
                 </div>
                 ${buildMetricTelemetrySvg(ride.samples, {
+                  metricKey: 'cadence',
                   label: 'Cadence',
                   unit: 'rpm',
                   color: '#38bdf8',
@@ -3785,6 +4097,7 @@ class HomeRoadsApp {
                   <span class="mono muted">Peloton Bridge</span>
                 </div>
                 ${buildMetricTelemetrySvg(ride.samples, {
+                  metricKey: 'resistance',
                   label: 'Resistance',
                   unit: '%',
                   color: '#f59e0b',
@@ -3798,6 +4111,7 @@ class HomeRoadsApp {
                   <span class="mono muted">${ride.avgHrBpm != null ? `Avg ${ride.avgHrBpm} bpm` : 'No HR'}</span>
                 </div>
                 ${buildMetricTelemetrySvg(ride.samples, {
+                  metricKey: 'hr',
                   label: 'Heart Rate',
                   unit: 'bpm',
                   color: '#ef5350',
@@ -3813,6 +4127,63 @@ class HomeRoadsApp {
                 ${buildElevationTelemetrySvg(ride.samples, p.units)}
               </div>
             </div>
+
+            ${
+              intervalSplits.length > 0
+                ? `
+                <div class="card-subtle" style="margin-bottom:16px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                    <h3 style="margin:0;">Per-Interval Splits (Target vs. Actual)</h3>
+                    <span class="muted" style="font-size:12px;">${intervalSplits.length} steps${ride.workoutAdherencePct != null ? ` · Overall ${ride.workoutAdherencePct}% In-Zone` : ''}</span>
+                  </div>
+                  <div style="overflow-x:auto;">
+                    <table class="data-table interval-splits-table">
+                      <thead>
+                        <tr>
+                          <th>Step</th>
+                          <th>Duration</th>
+                          <th>Target W</th>
+                          <th>Actual Avg W</th>
+                          <th>Avg Cad</th>
+                          <th>Avg HR</th>
+                          <th>In-Zone</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${intervalSplits
+                          .map((row) => {
+                            const deltaSign = row.deltaW > 0 ? '+' : '';
+                            const adhCls =
+                              row.skipped
+                                ? ''
+                                : row.adherencePct >= 80
+                                ? 'badge-sage'
+                                : row.adherencePct >= 60
+                                ? 'badge-accent'
+                                : 'badge-danger';
+                            return `
+                            <tr class="${row.skipped ? 'muted' : ''}">
+                              <td>
+                                <strong>${escapeHtml(row.label)}</strong>
+                                ${row.classTitle ? ` <span class="badge badge-sky" style="font-size:10px;">${escapeHtml(row.classTitle)}</span>` : ''}
+                              </td>
+                              <td class="mono">${row.skipped ? `0:00 / ${formatDuration(row.plannedDurationSec)}` : formatDuration(row.actualDurationSec)}</td>
+                              <td class="mono">${row.targetW} W</td>
+                              <td class="mono">${row.skipped ? '—' : `${row.actualAvgW} W <span class="muted">(${deltaSign}${row.deltaW})</span>`}</td>
+                              <td class="mono">${row.skipped ? '—' : `${row.avgCadenceRpm} rpm`}</td>
+                              <td class="mono">${row.skipped || row.avgHrBpm == null ? '—' : `${row.avgHrBpm} bpm`}</td>
+                              <td><span class="badge ${adhCls}">${row.skipped ? 'Skipped' : `${row.adherencePct}%`}</span></td>
+                            </tr>
+                          `;
+                          })
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              `
+                : ''
+            }
 
             <div class="card-subtle" style="margin-bottom:16px;">
               <h3 style="margin:0 0 10px;">Power Zone Breakdown</h3>
@@ -3942,7 +4313,15 @@ class HomeRoadsApp {
       modalRoot.querySelector('#apply-ftp-btn')?.addEventListener('click', async () => {
         if (!suggestedFtpW) return;
         const targetProfile = this.profiles.find((x) => x.id === ride.profileId) || this.activeProfile;
-        const prof = { ...targetProfile, ftpW: suggestedFtpW };
+        const prevHistory = Array.isArray(targetProfile.ftpHistory) ? [...targetProfile.ftpHistory] : [];
+        if (prevHistory.length === 0 && targetProfile.ftpW !== suggestedFtpW) {
+          prevHistory.push({
+            date: new Date(Date.now() - 86400000).toISOString(),
+            ftpW: targetProfile.ftpW,
+          });
+        }
+        prevHistory.push({ date: new Date().toISOString(), ftpW: suggestedFtpW });
+        const prof: Profile = { ...targetProfile, ftpW: suggestedFtpW, ftpHistory: prevHistory };
         await localStore.saveProfile(prof);
         this.profiles = await localStore.getProfiles();
         this.toast(`Updated ${prof.name}'s FTP to ${suggestedFtpW} W!`);
@@ -3953,6 +4332,12 @@ class HomeRoadsApp {
 
     if (this.detailRide) {
       const ride = this.detailRide;
+      const p = this.profiles.find((x) => x.id === ride.profileId) || this.activeProfile;
+      wireTelemetryCrosshairs(modalRoot, ride.samples, {
+        ftpW: ride.ftpW ?? p.ftpW,
+        units: p.units,
+        customBands: p.powerZones,
+      });
       modalRoot.querySelector('#close-detail-btn')?.addEventListener('click', () => {
         this.detailRide = null;
         this.renderModal();
