@@ -1,12 +1,19 @@
 import { HRZoneBand, PowerZoneBand, RideTotals } from '../types';
 
+/**
+ * Standard 7-zone Coggan / Peloton Power Zone model (% of FTP):
+ * Z1 Active Recovery (0-55%), Z2 Endurance (56-75%), Z3 Tempo (76-90%),
+ * Z4 Threshold (91-105%), Z5 VO2 Max (106-120%), Z6 Anaerobic Capacity (121-150%),
+ * Z7 Neuromuscular (>150%).
+ */
 export const DEFAULT_POWER_ZONES: PowerZoneBand[] = [
   { zone: 1, name: 'Active Recovery', minPct: 0, maxPct: 55, color: '#64748b' },
   { zone: 2, name: 'Endurance', minPct: 56, maxPct: 75, color: '#38bdf8' },
   { zone: 3, name: 'Tempo', minPct: 76, maxPct: 90, color: '#34a86e' },
   { zone: 4, name: 'Threshold', minPct: 91, maxPct: 105, color: '#e88c30' },
-  { zone: 5, name: 'VO2 Max', minPct: 106, maxPct: 120, color: '#ef5350' },
-  { zone: 6, name: 'Anaerobic', minPct: 121, maxPct: 999, color: '#b91c1c' },
+  { zone: 5, name: 'VO2 Max', minPct: 106, maxPct: 120, color: '#f97316' },
+  { zone: 6, name: 'Anaerobic Capacity', minPct: 121, maxPct: 150, color: '#ef5350' },
+  { zone: 7, name: 'Neuromuscular', minPct: 151, maxPct: 999, color: '#c026d3' },
 ];
 
 /**
@@ -134,9 +141,32 @@ export function getPowerZone(
   const bands = customBands && customBands.length > 0 ? customBands : DEFAULT_POWER_ZONES;
   const pct = (Math.max(0, powerW) / Math.max(50, ftpW)) * 100;
   for (let i = bands.length - 1; i >= 0; i--) {
-    if (pct >= bands[i].minPct) return bands[i];
+    const prevMax = i > 0 ? bands[i - 1].maxPct : -1;
+    if (pct >= bands[i].minPct - 1e-6 || (i > 0 && pct > prevMax + 1e-6)) return bands[i];
   }
   return bands[0];
+}
+
+/**
+ * Computes the continuous 0..1 position of a given wattage across the 7-segment
+ * Power Zone bar (each segment occupies 1/N of the bar width, with linear
+ * interpolation inside the active segment).
+ */
+export function computePowerZoneBarPosition(
+  powerW: number,
+  ftpW: number,
+  customBands?: PowerZoneBand[]
+): { zone: PowerZoneBand; segmentIndex: number; segmentFraction: number; barFraction: number } {
+  const bands = customBands && customBands.length > 0 ? customBands : DEFAULT_POWER_ZONES;
+  const pct = (Math.max(0, powerW) / Math.max(50, ftpW)) * 100;
+  const zone = getPowerZone(powerW, ftpW, bands);
+  const idx = Math.max(0, bands.findIndex((b) => b.zone === zone.zone));
+  const lo = idx === 0 ? 0 : bands[idx - 1].maxPct;
+  const hi = idx === bands.length - 1 ? lo + 50 : zone.maxPct;
+  const span = Math.max(1, hi - lo);
+  const segmentFraction = Math.max(0, Math.min(1, (pct - lo) / span));
+  const barFraction = Math.max(0, Math.min(1, (idx + segmentFraction) / bands.length));
+  return { zone, segmentIndex: idx, segmentFraction, barFraction };
 }
 
 export interface WeeklySummary {

@@ -1,4 +1,10 @@
 import { BleTelemetry } from '../types';
+import {
+  QzConnectionState,
+  QzParsedTelemetry,
+  QzSocketLike,
+  QzWebSocketAdapter,
+} from './qzAdapter';
 
 export const BLE_UUIDS = {
   FTMS_SERVICE: 0x1826,
@@ -20,6 +26,51 @@ export const STALE_TIMEOUT_MS = 3000;
 export const CRANK_IDLE_MS = 2500;
 /** Heart rate older than this is dropped instead of recorded. */
 export const HR_STALE_TIMEOUT_MS = 5000;
+export const BLE_RECONNECT_DELAYS_MS = [1500, 3000, 6000, 10000];
+export const BLE_HINTS_STORAGE_KEY = 'home-roads-ble-hints-v1';
+
+export interface BleDeviceHints {
+  bridgeName?: string;
+  bridgeId?: string;
+  bridgePairedAt?: string;
+  hrName?: string;
+  hrId?: string;
+  hrPairedAt?: string;
+}
+
+export function loadBleDeviceHints(): BleDeviceHints {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(BLE_HINTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as BleDeviceHints) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveBleDeviceHints(patch: Partial<BleDeviceHints>): BleDeviceHints {
+  const merged: BleDeviceHints = { ...loadBleDeviceHints(), ...patch };
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(BLE_HINTS_STORAGE_KEY, JSON.stringify(merged));
+    }
+  } catch {
+    // localStorage is best-effort
+  }
+  return merged;
+}
+
+export function clearBleDeviceHints(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(BLE_HINTS_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export interface FtmsDecodedPacket {
   powerW?: number;
@@ -117,7 +168,7 @@ export function simulatePelotonWatts(resistancePct: number, cadenceRpm: number):
 type TelemetryListener = (telemetry: BleTelemetry) => void;
 
 // Minimal Web Bluetooth typing so strict TS compiles cleanly without extra @types
-interface WebBluetoothDevice extends EventTarget {
+export interface WebBluetoothDevice extends EventTarget {
   id: string;
   name?: string;
   gatt?: {
@@ -126,13 +177,13 @@ interface WebBluetoothDevice extends EventTarget {
     disconnect(): void;
   };
 }
-interface WebBluetoothRemoteGATTServer {
+export interface WebBluetoothRemoteGATTServer {
   getPrimaryService(service: number | string): Promise<WebBluetoothRemoteGATTService>;
 }
-interface WebBluetoothRemoteGATTService {
+export interface WebBluetoothRemoteGATTService {
   getCharacteristic(char: number | string): Promise<WebBluetoothRemoteGATTCharacteristic>;
 }
-interface WebBluetoothRemoteGATTCharacteristic extends EventTarget {
+export interface WebBluetoothRemoteGATTCharacteristic extends EventTarget {
   value?: DataView;
   readValue(): Promise<DataView>;
   startNotifications(): Promise<WebBluetoothRemoteGATTCharacteristic>;
@@ -144,13 +195,20 @@ export class BluetoothManager {
   private bridgeChar: WebBluetoothRemoteGATTCharacteristic | null = null;
   private bridgeCharHandler: ((ev: Event) => void) | null = null;
   private hrDevice: WebBluetoothDevice | null = null;
+  private hrChar: WebBluetoothRemoteGATTCharacteristic | null = null;
+  private hrCharHandler: ((ev: Event) => void) | null = null;
 
   private reconnectAttempt = 0;
-  private reconnectTimer: number | null = null;
-  private watchdogTimer: number | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private hrReconnectAttempt = 0;
+  private hrReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+
+  // WebSocket / QDomyos-Zwift (QZ) telemetry adapter
+  private qzAdapter: QzWebSocketAdapter;
 
   // Built-in ESP32 Bridge + FR955 simulator state (500 ms updates)
-  private simTimer: number | null = null;
+  private simTimer: ReturnType<typeof setInterval> | null = null;
   public simEnabled = false;
   public simResistancePct = 55;
   public simCadenceRpm = 84;
@@ -179,14 +237,38 @@ export class BluetoothManager {
     lastHrAt: null,
     stale: false,
     reconnecting: false,
+    hrReconnecting: false,
   };
 
-  constructor() {
-    this.watchdogTimer = window.setInterval(() => this.checkStale(), 500);
+  constructor(opts?: { qzWsFactory?: (url: string) => QzSocketLike }) {
+    this.qzAdapter = new QzWebSocketAdapter({
+      wsFactory: opts?.qzWsFactory,
+      onTelemetry: (pkt) => this.handleQzTelemetry(pkt),
+      onStateChange: (state) => this.handleQzStateChange(state),
+    });
+    if (typeof setInterval !== 'undefined') {
+      this.watchdogTimer = setInterval(() => this.checkStale(), 500);
+    }
   }
 
   public static isWebBluetoothSupported(): boolean {
     return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
+  }
+
+  public getDeviceHints(): BleDeviceHints {
+    return loadBleDeviceHints();
+  }
+
+  public get qzState(): QzConnectionState {
+    return this.qzAdapter.state;
+  }
+
+  public get qzUrl(): string {
+    return this.qzAdapter.url;
+  }
+
+  public get qzError(): string | null {
+    return this.qzAdapter.lastError;
   }
 
   public subscribe(fn: TelemetryListener): () => void {
@@ -227,9 +309,100 @@ export class BluetoothManager {
   }
 
   /**
+   * Connects to a QDomyos-Zwift (QZ) or custom WebSocket telemetry feed (ws:// or wss://).
+   */
+  public connectQzWebSocket(url: string): string {
+    this.stopSimulator();
+    this.disconnectBridge();
+    return this.qzAdapter.connect(url);
+  }
+
+  public disconnectQzWebSocket(): void {
+    this.qzAdapter.disconnect();
+    if (this.telemetry.bridgeSource === 'qz-ws') {
+      this.telemetry.bridgeConnected = false;
+      this.telemetry.bridgeSource = 'none';
+      this.telemetry.bridgeFirmware = null;
+      this.telemetry.reconnecting = false;
+      this.telemetry.powerW = 0;
+      this.telemetry.cadenceRpm = 0;
+      this.telemetry.resistancePct = null;
+    }
+    if (this.telemetry.hrSource === 'qz-ws' && !this.hrDevice) {
+      this.telemetry.hrConnected = false;
+      this.telemetry.hrSource = 'none';
+      this.telemetry.hrBpm = null;
+    }
+    this.emit();
+  }
+
+  private handleQzTelemetry(pkt: QzParsedTelemetry): void {
+    const now = Date.now();
+    this.telemetry.bridgeConnected = true;
+    this.telemetry.bridgeSource = 'qz-ws';
+    this.telemetry.bridgeFirmware = 'QZ WebSocket';
+    this.telemetry.reconnecting = false;
+    this.telemetry.stale = false;
+
+    if (pkt.powerW !== undefined) {
+      this.telemetry.powerW = pkt.powerW;
+      this.telemetry.lastPowerAt = now;
+    }
+    if (pkt.cadenceRpm !== undefined) {
+      this.telemetry.cadenceRpm = pkt.cadenceRpm;
+      this.telemetry.lastCadenceAt = now;
+    }
+    if (pkt.resistancePct !== undefined) {
+      this.telemetry.resistancePct = pkt.resistancePct;
+      this.telemetry.lastResistanceAt = now;
+    }
+    if (pkt.hrBpm !== undefined && !this.hrDevice) {
+      this.telemetry.hrBpm = pkt.hrBpm;
+      this.telemetry.lastHrAt = now;
+      this.telemetry.hrConnected = true;
+      this.telemetry.hrSource = 'qz-ws';
+    }
+    this.emit();
+  }
+
+  private handleQzStateChange(state: QzConnectionState): void {
+    if (state === 'connected') {
+      this.telemetry.bridgeConnected = true;
+      this.telemetry.bridgeSource = 'qz-ws';
+      this.telemetry.bridgeFirmware = 'QZ WebSocket';
+      this.telemetry.reconnecting = false;
+      this.telemetry.stale = false;
+    } else if (state === 'reconnecting') {
+      if (this.telemetry.bridgeSource === 'qz-ws' || this.telemetry.bridgeSource === 'none') {
+        this.telemetry.bridgeConnected = false;
+        this.telemetry.reconnecting = true;
+        this.telemetry.powerW = 0;
+        this.telemetry.cadenceRpm = 0;
+      }
+    } else if (state === 'disconnected') {
+      if (this.telemetry.bridgeSource === 'qz-ws') {
+        this.telemetry.bridgeConnected = false;
+        this.telemetry.bridgeSource = 'none';
+        this.telemetry.bridgeFirmware = null;
+        this.telemetry.reconnecting = false;
+        this.telemetry.powerW = 0;
+        this.telemetry.cadenceRpm = 0;
+        this.telemetry.resistancePct = null;
+      }
+      if (this.telemetry.hrSource === 'qz-ws' && !this.hrDevice) {
+        this.telemetry.hrConnected = false;
+        this.telemetry.hrSource = 'none';
+        this.telemetry.hrBpm = null;
+      }
+    }
+    this.emit();
+  }
+
+  /**
    * Starts the realistic 500 ms ESP32 Peloton Bridge + FR955 desk simulator.
    */
   public startSimulator(initialResistance = 55, initialCadence = 84): void {
+    this.disconnectQzWebSocket();
     this.disconnectBridge();
     this.simEnabled = true;
     this.simDropout = false;
@@ -266,7 +439,7 @@ export class BluetoothManager {
       this.telemetry.stale = false;
       this.telemetry.reconnecting = false;
 
-      if (this.simHrEnabled) {
+      if (this.simHrEnabled && !this.hrDevice) {
         // Realistic physiological HR drift toward power-implied effort
         const targetHr = Math.min(
           this.simLthr + 14,
@@ -277,7 +450,7 @@ export class BluetoothManager {
         this.telemetry.lastHrAt = now;
         this.telemetry.hrConnected = true;
         this.telemetry.hrSource = 'simulator';
-      } else {
+      } else if (!this.hrDevice) {
         this.telemetry.hrBpm = null;
         this.telemetry.hrConnected = false;
         this.telemetry.hrSource = 'none';
@@ -286,14 +459,14 @@ export class BluetoothManager {
     };
 
     tick();
-    if (this.simTimer) window.clearInterval(this.simTimer);
-    this.simTimer = window.setInterval(tick, 500);
+    if (this.simTimer) clearInterval(this.simTimer);
+    this.simTimer = setInterval(tick, 500);
   }
 
   public stopSimulator(): void {
     this.simEnabled = false;
     if (this.simTimer) {
-      window.clearInterval(this.simTimer);
+      clearInterval(this.simTimer);
       this.simTimer = null;
     }
     if (this.telemetry.bridgeSource === 'simulator') {
@@ -329,7 +502,7 @@ export class BluetoothManager {
   public async connectBridge(): Promise<string> {
     if (!BluetoothManager.isWebBluetoothSupported()) {
       throw new Error(
-        'Web Bluetooth is unavailable in this browser (use Chrome/Edge on Mac, or the Capacitor iPad shell).'
+        'Web Bluetooth is unavailable in this browser (use Chrome/Edge on Mac, QZ WebSocket, or the Capacitor iPad shell).'
       );
     }
     const bt = (navigator as unknown as { bluetooth: { requestDevice(opts: unknown): Promise<WebBluetoothDevice> } }).bluetooth;
@@ -348,6 +521,7 @@ export class BluetoothManager {
     });
 
     this.stopSimulator();
+    this.disconnectQzWebSocket();
     this.disconnectBridge();
     this.bridgeDevice = device;
     this.reconnectAttempt = 0;
@@ -357,7 +531,13 @@ export class BluetoothManager {
       if (this.bridgeDevice === device) this.handleBridgeDisconnect();
     });
     await this.attachBridgeGatt(device);
-    return device.name || 'Peloton ESP32 Bridge';
+    const label = device.name || 'Peloton ESP32 Bridge';
+    saveBleDeviceHints({
+      bridgeName: label,
+      bridgeId: device.id,
+      bridgePairedAt: new Date().toISOString(),
+    });
+    return label;
   }
 
   private detachBridgeChar(): void {
@@ -503,12 +683,11 @@ export class BluetoothManager {
     this.lastCrankEventTime = null;
     this.emit();
 
-    const delays = [1500, 3000, 6000, 10000];
-    const delay = delays[Math.min(this.reconnectAttempt, delays.length - 1)];
+    const delay = BLE_RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, BLE_RECONNECT_DELAYS_MS.length - 1)];
     this.reconnectAttempt++;
 
-    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = window.setTimeout(async () => {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(async () => {
       if (!this.bridgeDevice) return;
       try {
         await this.attachBridgeGatt(this.bridgeDevice);
@@ -519,8 +698,71 @@ export class BluetoothManager {
     }, delay);
   }
 
+  private detachHrChar(): void {
+    if (this.hrChar && this.hrCharHandler) {
+      this.hrChar.removeEventListener('characteristicvaluechanged', this.hrCharHandler);
+    }
+    this.hrChar = null;
+    this.hrCharHandler = null;
+  }
+
+  private async attachHrGatt(device: WebBluetoothDevice): Promise<void> {
+    if (!device.gatt) throw new Error('Selected heart rate device has no GATT server.');
+    this.detachHrChar();
+    const server = await device.gatt.connect();
+    const hrSvc = await server.getPrimaryService(BLE_UUIDS.HEART_RATE_SERVICE);
+    const hrChar = await hrSvc.getCharacteristic(BLE_UUIDS.HEART_RATE_MEAS);
+    const onHrData = (ev: Event) => {
+      const dv = (ev.target as WebBluetoothRemoteGATTCharacteristic).value;
+      if (!dv) return;
+      const hr = decodeHeartRateMeasurement(dv);
+      if (hr != null) {
+        this.telemetry.hrBpm = hr;
+        this.telemetry.lastHrAt = Date.now();
+        this.telemetry.hrConnected = true;
+        this.telemetry.hrSource = 'ble-hr';
+        this.telemetry.hrReconnecting = false;
+        this.emit();
+      }
+    };
+    this.hrChar = hrChar;
+    this.hrCharHandler = onHrData;
+    hrChar.addEventListener('characteristicvaluechanged', onHrData);
+    await hrChar.startNotifications();
+
+    this.telemetry.hrConnected = true;
+    this.telemetry.hrSource = 'ble-hr';
+    this.telemetry.hrReconnecting = false;
+    this.emit();
+  }
+
+  private handleHrDisconnect(): void {
+    if (!this.hrDevice) return;
+    this.detachHrChar();
+    this.telemetry.hrConnected = false;
+    this.telemetry.hrBpm = null;
+    this.telemetry.hrReconnecting = true;
+    this.emit();
+
+    const delay =
+      BLE_RECONNECT_DELAYS_MS[Math.min(this.hrReconnectAttempt, BLE_RECONNECT_DELAYS_MS.length - 1)];
+    this.hrReconnectAttempt++;
+
+    if (this.hrReconnectTimer) clearTimeout(this.hrReconnectTimer);
+    this.hrReconnectTimer = setTimeout(async () => {
+      if (!this.hrDevice) return;
+      try {
+        await this.attachHrGatt(this.hrDevice);
+        this.hrReconnectAttempt = 0;
+      } catch {
+        this.handleHrDisconnect();
+      }
+    }, delay);
+  }
+
   /**
-   * Pairs a Garmin Forerunner 955 (broadcasting HR) or Bluetooth chest strap (0x180D / 0x2A37).
+   * Pairs a Garmin Forerunner 955 (broadcasting HR) or Bluetooth chest strap (0x180D / 0x2A37),
+   * with exponential-backoff auto-reconnect matching connectBridge().
    */
   public async connectHeartRate(): Promise<string> {
     if (!BluetoothManager.isWebBluetoothSupported()) {
@@ -531,44 +773,46 @@ export class BluetoothManager {
       filters: [{ services: [BLE_UUIDS.HEART_RATE_SERVICE] }],
     });
 
-    const prevHr = this.hrDevice;
+    this.disconnectHeartRate();
     this.hrDevice = device;
-    if (prevHr && prevHr !== device && prevHr.gatt?.connected) {
-      prevHr.gatt.disconnect();
-    }
+    this.hrReconnectAttempt = 0;
     device.addEventListener('gattserverdisconnected', () => {
-      if (this.hrDevice !== device) return;
-      this.hrDevice = null;
+      if (this.hrDevice === device) this.handleHrDisconnect();
+    });
+
+    await this.attachHrGatt(device);
+    const label = device.name || 'Heart Rate Sensor';
+    saveBleDeviceHints({
+      hrName: label,
+      hrId: device.id,
+      hrPairedAt: new Date().toISOString(),
+    });
+    return label;
+  }
+
+  public disconnectHeartRate(): void {
+    if (this.hrReconnectTimer) {
+      clearTimeout(this.hrReconnectTimer);
+      this.hrReconnectTimer = null;
+    }
+    this.detachHrChar();
+    const device = this.hrDevice;
+    this.hrDevice = null;
+    if (device?.gatt?.connected) {
+      device.gatt.disconnect();
+    }
+    if (this.telemetry.hrSource === 'ble-hr') {
       this.telemetry.hrConnected = false;
       this.telemetry.hrSource = 'none';
       this.telemetry.hrBpm = null;
-      this.emit();
-    });
-
-    const server = await device.gatt!.connect();
-    const hrSvc = await server.getPrimaryService(BLE_UUIDS.HEART_RATE_SERVICE);
-    const hrChar = await hrSvc.getCharacteristic(BLE_UUIDS.HEART_RATE_MEAS);
-    hrChar.addEventListener('characteristicvaluechanged', (ev: Event) => {
-      const dv = (ev.target as WebBluetoothRemoteGATTCharacteristic).value;
-      if (!dv) return;
-      const hr = decodeHeartRateMeasurement(dv);
-      if (hr != null) {
-        this.telemetry.hrBpm = hr;
-        this.telemetry.lastHrAt = Date.now();
-        this.emit();
-      }
-    });
-    await hrChar.startNotifications();
-
-    this.telemetry.hrConnected = true;
-    this.telemetry.hrSource = 'ble-hr';
+    }
+    this.telemetry.hrReconnecting = false;
     this.emit();
-    return device.name || 'Heart Rate Sensor';
   }
 
   public disconnectBridge(): void {
     if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
+      clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.detachBridgeChar();
@@ -588,8 +832,9 @@ export class BluetoothManager {
 
   public dispose(): void {
     this.stopSimulator();
+    this.disconnectQzWebSocket();
     this.disconnectBridge();
-    if (this.hrDevice?.gatt?.connected) this.hrDevice.gatt.disconnect();
-    if (this.watchdogTimer) window.clearInterval(this.watchdogTimer);
+    this.disconnectHeartRate();
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
   }
 }

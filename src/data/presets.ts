@@ -66,6 +66,12 @@ const RAMP_TEST_STEPS: WorkoutStep[] = Array.from({ length: 20 }, (_, i) => {
   };
 });
 
+function repeatSteps(count: number, make: (index: number) => WorkoutStep[]): WorkoutStep[] {
+  const out: WorkoutStep[] = [];
+  for (let i = 0; i < count; i++) out.push(...make(i));
+  return out;
+}
+
 export const DEFAULT_WORKOUTS: Workout[] = [
   {
     id: 'free-ride',
@@ -74,11 +80,123 @@ export const DEFAULT_WORKOUTS: Workout[] = [
     category: 'free',
     steps: [],
   },
+
+  // --- Warmup & Cooldown ---
+  {
+    id: 'warmup-5',
+    name: '5m Warmup Ride',
+    description: 'Progressive spin from Z1 into Z2 with two short cadence spin-ups to prep your legs.',
+    category: 'warmup-cooldown',
+    steps: [
+      { label: 'Easy Spin (Z1)', durationSec: 90, targetFtpPct: 0.48, cadenceTarget: 82 },
+      { label: 'Build to Z2', durationSec: 90, targetFtpPct: 0.65, cadenceTarget: 88 },
+      { label: 'Spin-Up #1', durationSec: 30, targetFtpPct: 0.85, cadenceTarget: 100 },
+      { label: 'Settle (Z2)', durationSec: 30, targetFtpPct: 0.62, cadenceTarget: 85 },
+      { label: 'Spin-Up #2', durationSec: 30, targetFtpPct: 0.90, cadenceTarget: 102 },
+      { label: 'Ready to Ride', durationSec: 30, targetFtpPct: 0.55, cadenceTarget: 84 },
+    ],
+  },
+  {
+    id: 'warmup-10',
+    name: '10m Power Zone Warmup',
+    description: 'Classic Peloton warmup: flat road, spin-ups, and a short Z3 build before a main class.',
+    category: 'warmup-cooldown',
+    steps: [
+      { label: 'Flat Road (Z1)', durationSec: 180, targetFtpPct: 0.50, cadenceTarget: 82 },
+      ...repeatSteps(3, (i) => [
+        { label: `Spin-Up #${i + 1}`, durationSec: 30, targetFtpPct: 0.78, cadenceTarget: 102 },
+        { label: `Easy Spin #${i + 1}`, durationSec: 30, targetFtpPct: 0.52, cadenceTarget: 84 },
+      ]),
+      { label: 'Endurance Build (Z2)', durationSec: 120, targetFtpPct: 0.68, cadenceTarget: 88 },
+      { label: 'Tempo Opener (Z3)', durationSec: 60, targetFtpPct: 0.84, cadenceTarget: 92 },
+      { label: 'Easy Reset (Z1)', durationSec: 60, targetFtpPct: 0.50, cadenceTarget: 82 },
+    ],
+  },
+  {
+    id: 'cooldown-5',
+    name: '5m Cool Down Ride',
+    description: 'Gradually flush the legs and bring heart rate down after a hard effort.',
+    category: 'warmup-cooldown',
+    steps: [
+      { label: 'Flush Spin (Z2)', durationSec: 120, targetFtpPct: 0.60, cadenceTarget: 85 },
+      { label: 'Easy Recovery (Z1)', durationSec: 120, targetFtpPct: 0.48, cadenceTarget: 78 },
+      { label: 'Feather Light Spin', durationSec: 60, targetFtpPct: 0.38, cadenceTarget: 72 },
+    ],
+  },
+  {
+    id: 'cooldown-10',
+    name: '10m Recovery Cool Down',
+    description: 'Extended gentle spin-down from low Z2 into relaxed Z1 recovery.',
+    category: 'warmup-cooldown',
+    steps: [
+      { label: 'Gentle Aerobic Flush', durationSec: 240, targetFtpPct: 0.60, cadenceTarget: 84 },
+      { label: 'Relaxed Z1 Spin', durationSec: 240, targetFtpPct: 0.48, cadenceTarget: 78 },
+      { label: 'Final Easy Spin', durationSec: 120, targetFtpPct: 0.38, cadenceTarget: 72 },
+    ],
+  },
+
+  // --- Low Impact ---
+  {
+    id: 'low-impact-20',
+    name: '20m Low Impact Ride',
+    description: 'Seated, knee-friendly cadence drills and smooth Z1–Z2 endurance with zero out-of-the-saddle spikes.',
+    category: 'low-impact',
+    steps: [
+      { label: 'Easy Warmup (Z1)', durationSec: 240, targetFtpPct: 0.50, cadenceTarget: 82 },
+      { label: 'Smooth Pedal Stroke (Z2)', durationSec: 300, targetFtpPct: 0.65, cadenceTarget: 86 },
+      { label: 'Cadence Focus (Z2)', durationSec: 240, targetFtpPct: 0.70, cadenceTarget: 92 },
+      { label: 'Steady Seated Spin (Z2)', durationSec: 240, targetFtpPct: 0.64, cadenceTarget: 84 },
+      { label: 'Cool Down (Z1)', durationSec: 180, targetFtpPct: 0.46, cadenceTarget: 78 },
+    ],
+  },
+  {
+    id: 'low-impact-30',
+    name: '30m Low Impact Ride',
+    description: '30 minutes of seated aerobic work staying below 50% resistance feel with steady Z2/low-Z3 cadence blocks.',
+    category: 'low-impact',
+    steps: [
+      { label: 'Warmup (Z1)', durationSec: 300, targetFtpPct: 0.50, cadenceTarget: 82 },
+      { label: 'Endurance Block #1 (Z2)', durationSec: 420, targetFtpPct: 0.66, cadenceTarget: 88 },
+      { label: 'Light Tempo Seated (Z3)', durationSec: 240, targetFtpPct: 0.78, cadenceTarget: 90 },
+      { label: 'Easy Recovery (Z1)', durationSec: 120, targetFtpPct: 0.52, cadenceTarget: 82 },
+      { label: 'Endurance Block #2 (Z2)', durationSec: 480, targetFtpPct: 0.68, cadenceTarget: 88 },
+      { label: 'Cool Down (Z1)', durationSec: 240, targetFtpPct: 0.45, cadenceTarget: 76 },
+    ],
+  },
+
+  // --- Power Zone Endurance (PZE) ---
+  {
+    id: 'pze-15',
+    name: '15m Power Zone Endurance',
+    description: 'Compact Z2/Z3 aerobic maintenance session ideal for stacking or busy mornings.',
+    category: 'pze',
+    steps: [
+      { label: 'Warmup (Z1)', durationSec: 180, targetFtpPct: 0.52, cadenceTarget: 84 },
+      { label: 'Endurance (Z2)', durationSec: 240, targetFtpPct: 0.68, cadenceTarget: 88 },
+      { label: 'Tempo (Z3)', durationSec: 180, targetFtpPct: 0.82, cadenceTarget: 90 },
+      { label: 'Endurance (Z2)', durationSec: 180, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Cool Down (Z1)', durationSec: 120, targetFtpPct: 0.48, cadenceTarget: 80 },
+    ],
+  },
+  {
+    id: 'pze-20',
+    name: '20m Power Zone Endurance',
+    description: 'Alternating Zone 2 and Zone 3 endurance blocks to build aerobic efficiency.',
+    category: 'pze',
+    steps: [
+      { label: 'Warmup (Z1)', durationSec: 240, targetFtpPct: 0.52, cadenceTarget: 84 },
+      { label: 'Endurance (Z2)', durationSec: 240, targetFtpPct: 0.68, cadenceTarget: 88 },
+      { label: 'Tempo (Z3)', durationSec: 240, targetFtpPct: 0.83, cadenceTarget: 90 },
+      { label: 'Endurance (Z2)', durationSec: 180, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Tempo (Z3)', durationSec: 180, targetFtpPct: 0.83, cadenceTarget: 90 },
+      { label: 'Cool Down (Z1)', durationSec: 120, targetFtpPct: 0.48, cadenceTarget: 80 },
+    ],
+  },
   {
     id: 'z2-aerobic-30',
     name: '30m Aerobic Base (Z2)',
     description: 'Steady Zone 2 endurance spin for weight loss, aerobic base, and general fitness.',
-    category: 'endurance',
+    category: 'pze',
     steps: [
       { label: 'Easy Warmup', durationSec: 300, targetFtpPct: 0.55, cadenceTarget: 85 },
       { label: 'Steady Aerobic Z2', durationSec: 1200, targetFtpPct: 0.70, cadenceTarget: 88 },
@@ -86,10 +204,94 @@ export const DEFAULT_WORKOUTS: Workout[] = [
     ],
   },
   {
+    id: 'pze-30',
+    name: '30m Power Zone Endurance (Z2/Z3)',
+    description: 'Classic Peloton 30-min PZE alternating 4-min Zone 3 tempo and 3-min Zone 2 base blocks.',
+    category: 'pze',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 360, targetFtpPct: 0.56, cadenceTarget: 85 },
+      { label: 'Tempo #1 (Z3)', durationSec: 240, targetFtpPct: 0.83, cadenceTarget: 90 },
+      { label: 'Endurance #1 (Z2)', durationSec: 180, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Tempo #2 (Z3)', durationSec: 240, targetFtpPct: 0.84, cadenceTarget: 90 },
+      { label: 'Endurance #2 (Z2)', durationSec: 180, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Tempo #3 (Z3)', durationSec: 240, targetFtpPct: 0.84, cadenceTarget: 90 },
+      { label: 'Endurance #3 (Z2)', durationSec: 180, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Cool Down (Z1)', durationSec: 180, targetFtpPct: 0.48, cadenceTarget: 80 },
+    ],
+  },
+  {
+    id: 'pze-45',
+    name: '45m Power Zone Endurance',
+    description: '45 minutes of sustained Zone 2 and Zone 3 intervals for deep aerobic endurance.',
+    category: 'pze',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 480, targetFtpPct: 0.56, cadenceTarget: 85 },
+      { label: 'Tempo #1 (Z3)', durationSec: 360, targetFtpPct: 0.83, cadenceTarget: 90 },
+      { label: 'Endurance #1 (Z2)', durationSec: 240, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Tempo #2 (Z3)', durationSec: 360, targetFtpPct: 0.84, cadenceTarget: 90 },
+      { label: 'Endurance #2 (Z2)', durationSec: 240, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Tempo #3 (Z3)', durationSec: 420, targetFtpPct: 0.84, cadenceTarget: 90 },
+      { label: 'Endurance #3 (Z2)', durationSec: 300, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Cool Down (Z1)', durationSec: 300, targetFtpPct: 0.48, cadenceTarget: 80 },
+    ],
+  },
+  {
+    id: 'pze-60',
+    name: '60m Power Zone Endurance',
+    description: 'Full 60-minute weekend endurance builder staying strictly inside Zones 2 & 3.',
+    category: 'pze',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 600, targetFtpPct: 0.56, cadenceTarget: 85 },
+      { label: 'Endurance Base (Z2)', durationSec: 360, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Tempo #1 (Z3)', durationSec: 480, targetFtpPct: 0.83, cadenceTarget: 90 },
+      { label: 'Endurance #2 (Z2)', durationSec: 300, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Tempo #2 (Z3)', durationSec: 480, targetFtpPct: 0.84, cadenceTarget: 90 },
+      { label: 'Endurance #3 (Z2)', durationSec: 300, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Tempo #3 (Z3)', durationSec: 480, targetFtpPct: 0.83, cadenceTarget: 90 },
+      { label: 'Endurance Finish (Z2)', durationSec: 300, targetFtpPct: 0.68, cadenceTarget: 86 },
+      { label: 'Cool Down (Z1)', durationSec: 300, targetFtpPct: 0.48, cadenceTarget: 80 },
+    ],
+  },
+
+  // --- Power Zone (PZ) ---
+  {
+    id: 'pz-20',
+    name: '20m Power Zone Ride',
+    description: 'Focused Zone 3/Zone 4 threshold progression in 20 minutes.',
+    category: 'pz',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 240, targetFtpPct: 0.56, cadenceTarget: 85 },
+      { label: 'Tempo (Z3)', durationSec: 180, targetFtpPct: 0.84, cadenceTarget: 88 },
+      { label: 'Threshold #1 (Z4)', durationSec: 180, targetFtpPct: 0.98, cadenceTarget: 90 },
+      { label: 'Recovery (Z1)', durationSec: 120, targetFtpPct: 0.50, cadenceTarget: 80 },
+      { label: 'Threshold #2 (Z4)', durationSec: 240, targetFtpPct: 1.00, cadenceTarget: 90 },
+      { label: 'VO2 Finisher (Z5)', durationSec: 60, targetFtpPct: 1.12, cadenceTarget: 94 },
+      { label: 'Cool Down (Z1)', durationSec: 180, targetFtpPct: 0.48, cadenceTarget: 80 },
+    ],
+  },
+  {
+    id: 'pz-30',
+    name: '30m Power Zone Ride',
+    description: 'Peloton staple 30-min PZ ride with Zone 4 threshold intervals and Zone 5 kicks.',
+    category: 'pz',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 360, targetFtpPct: 0.56, cadenceTarget: 85 },
+      { label: 'Tempo Opener (Z3)', durationSec: 180, targetFtpPct: 0.85, cadenceTarget: 88 },
+      { label: 'Threshold #1 (Z4)', durationSec: 240, targetFtpPct: 0.98, cadenceTarget: 90 },
+      { label: 'Recovery #1 (Z1)', durationSec: 120, targetFtpPct: 0.50, cadenceTarget: 80 },
+      { label: 'Threshold #2 (Z4)', durationSec: 240, targetFtpPct: 1.00, cadenceTarget: 90 },
+      { label: 'VO2 Push (Z5)', durationSec: 60, targetFtpPct: 1.12, cadenceTarget: 95 },
+      { label: 'Recovery #2 (Z1)', durationSec: 120, targetFtpPct: 0.50, cadenceTarget: 80 },
+      { label: 'Threshold #3 (Z4)', durationSec: 240, targetFtpPct: 1.00, cadenceTarget: 90 },
+      { label: 'VO2 Kick (Z5)', durationSec: 60, targetFtpPct: 1.14, cadenceTarget: 95 },
+      { label: 'Cool Down (Z1)', durationSec: 180, targetFtpPct: 0.48, cadenceTarget: 80 },
+    ],
+  },
+  {
     id: 'sweet-spot-36',
     name: '36m Sweet Spot (3×6m)',
     description: 'Three sub-threshold blocks at 88–92% FTP with 3-minute recoveries.',
-    category: 'intervals',
+    category: 'pz',
     steps: [
       { label: 'Warmup Spin', durationSec: 360, targetFtpPct: 0.58, cadenceTarget: 85 },
       { label: 'Sweet Spot #1', durationSec: 360, targetFtpPct: 0.90, cadenceTarget: 90 },
@@ -100,6 +302,209 @@ export const DEFAULT_WORKOUTS: Workout[] = [
       { label: 'Cool Down', durationSec: 360, targetFtpPct: 0.48, cadenceTarget: 80 },
     ],
   },
+  {
+    id: 'pz-45',
+    name: '45m Power Zone Ride',
+    description: 'Classic 45-min Power Zone ladder climbing through Zones 3, 4, and 5.',
+    category: 'pz',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 480, targetFtpPct: 0.56, cadenceTarget: 85 },
+      { label: 'Tempo (Z3)', durationSec: 240, targetFtpPct: 0.85, cadenceTarget: 88 },
+      { label: 'Threshold #1 (Z4)', durationSec: 300, targetFtpPct: 0.98, cadenceTarget: 90 },
+      { label: 'Recovery #1 (Z1)', durationSec: 180, targetFtpPct: 0.50, cadenceTarget: 80 },
+      { label: 'Threshold #2 (Z4)', durationSec: 300, targetFtpPct: 1.00, cadenceTarget: 90 },
+      { label: 'VO2 Max #1 (Z5)', durationSec: 120, targetFtpPct: 1.13, cadenceTarget: 94 },
+      { label: 'Recovery #2 (Z1)', durationSec: 180, targetFtpPct: 0.50, cadenceTarget: 80 },
+      { label: 'Threshold #3 (Z4)', durationSec: 360, targetFtpPct: 0.99, cadenceTarget: 90 },
+      { label: 'VO2 Max #2 (Z5)', durationSec: 120, targetFtpPct: 1.15, cadenceTarget: 95 },
+      { label: 'Recovery #3 (Z1)', durationSec: 120, targetFtpPct: 0.50, cadenceTarget: 80 },
+      { label: 'Cool Down (Z1)', durationSec: 300, targetFtpPct: 0.46, cadenceTarget: 78 },
+    ],
+  },
+  {
+    id: 'pz-60',
+    name: '60m Power Zone Threshold',
+    description: 'Four 7-minute Zone 4 threshold blocks anchored by steady Zone 2 recoveries.',
+    category: 'pz',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 600, targetFtpPct: 0.58, cadenceTarget: 85 },
+      ...repeatSteps(4, (i) => [
+        { label: `Threshold #${i + 1} (Z4)`, durationSec: 420, targetFtpPct: 0.98, cadenceTarget: 90 },
+        { label: `Active Recovery #${i + 1} (Z2)`, durationSec: 240, targetFtpPct: 0.62, cadenceTarget: 84 },
+      ]),
+      { label: 'Cool Down (Z1)', durationSec: 360, targetFtpPct: 0.46, cadenceTarget: 78 },
+    ],
+  },
+
+  // --- Power Zone Max (PZ Max) ---
+  {
+    id: 'pz-max-20',
+    name: '20m Power Zone Max',
+    description: 'High-intensity Zone 5 & Zone 6 anaerobic intervals with full Zone 1 recoveries.',
+    category: 'pz-max',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 300, targetFtpPct: 0.58, cadenceTarget: 86 },
+      ...repeatSteps(4, (i) => [
+        { label: `Anaerobic Surge #${i + 1} (Z6)`, durationSec: 60, targetFtpPct: 1.32, cadenceTarget: 96 },
+        { label: `Recovery #${i + 1} (Z1)`, durationSec: 120, targetFtpPct: 0.48, cadenceTarget: 80 },
+      ]),
+      { label: 'Cool Down (Z1)', durationSec: 180, targetFtpPct: 0.45, cadenceTarget: 78 },
+    ],
+  },
+  {
+    id: 'pz-max-30',
+    name: '30m Power Zone Max (Z5/Z6/Z7)',
+    description: 'Top-end VO2, anaerobic capacity, and neuromuscular sprint intervals.',
+    category: 'pz-max',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 420, targetFtpPct: 0.58, cadenceTarget: 86 },
+      ...repeatSteps(3, (i) => [
+        { label: `VO2 Max #${i + 1} (Z5)`, durationSec: 120, targetFtpPct: 1.15, cadenceTarget: 94 },
+        { label: `Recovery #${i + 1} (Z1)`, durationSec: 120, targetFtpPct: 0.48, cadenceTarget: 80 },
+      ]),
+      ...repeatSteps(4, (i) => [
+        { label: `Max Sprint #${i + 1} (Z7)`, durationSec: 30, targetFtpPct: 1.60, cadenceTarget: 105 },
+        { label: `Spin Recovery #${i + 1} (Z1)`, durationSec: 90, targetFtpPct: 0.46, cadenceTarget: 78 },
+      ]),
+      { label: 'Cool Down (Z1)', durationSec: 180, targetFtpPct: 0.45, cadenceTarget: 78 },
+    ],
+  },
+  {
+    id: 'pz-max-45',
+    name: '45m Power Zone Max',
+    description: 'Two hard anaerobic sets combining Z5 VO2 builds and Z6 punches with generous recovery.',
+    category: 'pz-max',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 540, targetFtpPct: 0.58, cadenceTarget: 86 },
+      ...repeatSteps(4, (i) => [
+        { label: `VO2 Block #${i + 1} (Z5)`, durationSec: 150, targetFtpPct: 1.14, cadenceTarget: 94 },
+        { label: `Recovery #${i + 1} (Z1)`, durationSec: 150, targetFtpPct: 0.48, cadenceTarget: 80 },
+      ]),
+      ...repeatSteps(4, (i) => [
+        { label: `Anaerobic Punch #${i + 1} (Z6)`, durationSec: 60, targetFtpPct: 1.35, cadenceTarget: 98 },
+        { label: `Easy Flush #${i + 1} (Z1)`, durationSec: 120, targetFtpPct: 0.46, cadenceTarget: 80 },
+      ]),
+      { label: 'Cool Down (Z1)', durationSec: 240, targetFtpPct: 0.45, cadenceTarget: 78 },
+    ],
+  },
+
+  // --- Tabata / HIIT ---
+  {
+    id: 'tabata-15',
+    name: '15m Tabata Ride (20s/10s)',
+    description: 'Two classic 4-minute Tabata blocks (8× 20s all-out / 10s rest) with warmup and cooldown.',
+    category: 'hiit',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 240, targetFtpPct: 0.58, cadenceTarget: 86 },
+      ...repeatSteps(8, (i) => [
+        { label: `Tabata 1 · Effort ${i + 1}`, durationSec: 20, targetFtpPct: 1.40, cadenceTarget: 100 },
+        { label: `Tabata 1 · Rest ${i + 1}`, durationSec: 10, targetFtpPct: 0.42, cadenceTarget: 75 },
+      ]),
+      { label: 'Mid-Ride Recovery', durationSec: 60, targetFtpPct: 0.48, cadenceTarget: 80 },
+      ...repeatSteps(8, (i) => [
+        { label: `Tabata 2 · Effort ${i + 1}`, durationSec: 20, targetFtpPct: 1.42, cadenceTarget: 100 },
+        { label: `Tabata 2 · Rest ${i + 1}`, durationSec: 10, targetFtpPct: 0.42, cadenceTarget: 75 },
+      ]),
+      { label: 'Cool Down (Z1)', durationSec: 120, targetFtpPct: 0.45, cadenceTarget: 76 },
+    ],
+  },
+  {
+    id: 'tabata-20',
+    name: '20m Tabata Ride (3 Blocks)',
+    description: 'Three 4-minute Tabata rounds (20s on / 10s off) separated by 1-minute flushes.',
+    category: 'hiit',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 240, targetFtpPct: 0.58, cadenceTarget: 86 },
+      ...repeatSteps(8, (i) => [
+        { label: `Set 1 · Sprint ${i + 1}`, durationSec: 20, targetFtpPct: 1.38, cadenceTarget: 100 },
+        { label: `Set 1 · Rest ${i + 1}`, durationSec: 10, targetFtpPct: 0.42, cadenceTarget: 75 },
+      ]),
+      { label: 'Recovery Between Sets', durationSec: 60, targetFtpPct: 0.48, cadenceTarget: 80 },
+      ...repeatSteps(8, (i) => [
+        { label: `Set 2 · Sprint ${i + 1}`, durationSec: 20, targetFtpPct: 1.40, cadenceTarget: 100 },
+        { label: `Set 2 · Rest ${i + 1}`, durationSec: 10, targetFtpPct: 0.42, cadenceTarget: 75 },
+      ]),
+      { label: 'Recovery Between Sets', durationSec: 60, targetFtpPct: 0.48, cadenceTarget: 80 },
+      ...repeatSteps(8, (i) => [
+        { label: `Set 3 · Sprint ${i + 1}`, durationSec: 20, targetFtpPct: 1.44, cadenceTarget: 102 },
+        { label: `Set 3 · Rest ${i + 1}`, durationSec: 10, targetFtpPct: 0.42, cadenceTarget: 75 },
+      ]),
+      { label: 'Cool Down (Z1)', durationSec: 120, targetFtpPct: 0.45, cadenceTarget: 76 },
+    ],
+  },
+  {
+    id: 'hiit-hills-30',
+    name: '30m HIIT & Hills',
+    description: '15 minutes of sharp 45s/45s HIIT surges followed by heavy cadence-drop climbs.',
+    category: 'hiit',
+    steps: [
+      { label: 'Warmup (Z1–Z2)', durationSec: 300, targetFtpPct: 0.56, cadenceTarget: 85 },
+      ...repeatSteps(6, (i) => [
+        { label: `HIIT Push #${i + 1} (Z6)`, durationSec: 45, targetFtpPct: 1.28, cadenceTarget: 98 },
+        { label: `HIIT Rest #${i + 1} (Z1)`, durationSec: 45, targetFtpPct: 0.48, cadenceTarget: 80 },
+      ]),
+      { label: 'Transition Flush (Z2)', durationSec: 120, targetFtpPct: 0.60, cadenceTarget: 84 },
+      { label: 'Heavy Hill #1 (Z4)', durationSec: 180, targetFtpPct: 0.96, cadenceTarget: 72 },
+      { label: 'Crest Recovery (Z1)', durationSec: 90, targetFtpPct: 0.50, cadenceTarget: 82 },
+      { label: 'Heavy Hill #2 (Z4–Z5)', durationSec: 180, targetFtpPct: 1.05, cadenceTarget: 70 },
+      { label: 'Crest Recovery (Z1)', durationSec: 90, targetFtpPct: 0.50, cadenceTarget: 82 },
+      { label: 'Final Summit Push (Z5)', durationSec: 120, targetFtpPct: 1.12, cadenceTarget: 74 },
+      { label: 'Cool Down (Z1)', durationSec: 180, targetFtpPct: 0.45, cadenceTarget: 78 },
+    ],
+  },
+
+  // --- Climb Rides ---
+  {
+    id: 'climb-20',
+    name: '20m Climb Ride',
+    description: 'Progressive resistance climb stepping from Z3 tempo to a standing Z5 summit push.',
+    category: 'climb',
+    steps: [
+      { label: 'Approach Warmup (Z2)', durationSec: 240, targetFtpPct: 0.60, cadenceTarget: 84 },
+      { label: 'Lower Slopes (Z3)', durationSec: 240, targetFtpPct: 0.84, cadenceTarget: 76 },
+      { label: 'Mid-Mountain Grind (Z4)', durationSec: 240, targetFtpPct: 0.96, cadenceTarget: 72 },
+      { label: 'Switchback Pitch (Z4)', durationSec: 180, targetFtpPct: 1.02, cadenceTarget: 68 },
+      { label: 'Summit Attack (Z5)', durationSec: 120, targetFtpPct: 1.14, cadenceTarget: 70 },
+      { label: 'Descent Spin (Z1)', durationSec: 180, targetFtpPct: 0.46, cadenceTarget: 82 },
+    ],
+  },
+  {
+    id: 'climb-30',
+    name: '30m Climb Ride',
+    description: 'Two sustained low-cadence mountain ascents with a brief valley recovery in between.',
+    category: 'climb',
+    steps: [
+      { label: 'Warmup Spin (Z1–Z2)', durationSec: 300, targetFtpPct: 0.58, cadenceTarget: 85 },
+      { label: 'Climb 1 · Base (Z3)', durationSec: 240, targetFtpPct: 0.84, cadenceTarget: 76 },
+      { label: 'Climb 1 · Steep Pitch (Z4)', durationSec: 240, targetFtpPct: 0.98, cadenceTarget: 70 },
+      { label: 'Climb 1 · Crest (Z5)', durationSec: 60, targetFtpPct: 1.12, cadenceTarget: 72 },
+      { label: 'Valley Recovery (Z1)', durationSec: 180, targetFtpPct: 0.50, cadenceTarget: 84 },
+      { label: 'Climb 2 · Base (Z3)', durationSec: 180, targetFtpPct: 0.86, cadenceTarget: 76 },
+      { label: 'Climb 2 · Threshold Grind (Z4)', durationSec: 300, targetFtpPct: 1.00, cadenceTarget: 68 },
+      { label: 'Summit Kick (Z5)', durationSec: 120, targetFtpPct: 1.15, cadenceTarget: 72 },
+      { label: 'Cool Down Descent (Z1)', durationSec: 180, targetFtpPct: 0.45, cadenceTarget: 80 },
+    ],
+  },
+  {
+    id: 'climb-45',
+    name: '45m Alpine Climb',
+    description: 'Long hors-catégorie mountain pass with steady torque blocks and out-of-the-saddle surges.',
+    category: 'climb',
+    steps: [
+      { label: 'Valley Warmup (Z1–Z2)', durationSec: 420, targetFtpPct: 0.58, cadenceTarget: 85 },
+      { label: 'Foothills (Z3)', durationSec: 360, targetFtpPct: 0.83, cadenceTarget: 78 },
+      { label: 'Mid-Pass Grind (Z4)', durationSec: 360, targetFtpPct: 0.96, cadenceTarget: 72 },
+      { label: 'False Flat Recovery (Z2)', durationSec: 180, targetFtpPct: 0.66, cadenceTarget: 84 },
+      { label: 'Hairpin Pitch #1 (Z4)', durationSec: 360, targetFtpPct: 1.00, cadenceTarget: 70 },
+      { label: 'Hairpin Surge (Z5)', durationSec: 120, targetFtpPct: 1.12, cadenceTarget: 74 },
+      { label: 'Brief Catch-Breath (Z2)', durationSec: 180, targetFtpPct: 0.64, cadenceTarget: 84 },
+      { label: 'Final Ascent (Z4)', durationSec: 300, targetFtpPct: 1.02, cadenceTarget: 68 },
+      { label: 'Summit Sprint (Z5–Z6)', durationSec: 120, targetFtpPct: 1.20, cadenceTarget: 76 },
+      { label: 'Cool Down Spin (Z1)', durationSec: 300, targetFtpPct: 0.46, cadenceTarget: 80 },
+    ],
+  },
+
+  // --- FTP Tests ---
   {
     id: 'ftp-test-20',
     name: '20-Minute FTP Test',

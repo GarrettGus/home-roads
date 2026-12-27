@@ -208,11 +208,16 @@ export interface Ride {
   exportedTo: {
     fit?: string;
     strava?: string;
+    intervalsIcu?: string;
     garminManual?: boolean;
     appleHealth?: string;
   };
   hrZoneSeconds: Record<string, number>;
   powerZoneSeconds: Record<number, number>;
+  /** Live-integrated mechanical work in kJ (optional for backward compatibility with older stored rides). */
+  totalOutputKj?: number;
+  /** Best rolling output in kJ for standard durations in minutes (10, 15, 20, 30, 45, 60). */
+  bestDurationKj?: Record<number, number>;
 }
 
 /** Everything about a ride except its 1 Hz recording. */
@@ -229,11 +234,26 @@ export interface WorkoutStep {
   isFtpTestBlock?: boolean;
 }
 
+export type WorkoutCategory =
+  | 'free'
+  | 'pze'
+  | 'pz'
+  | 'pz-max'
+  | 'hiit'
+  | 'climb'
+  | 'low-impact'
+  | 'warmup-cooldown'
+  | 'endurance'
+  | 'intervals'
+  | 'ftp-test'
+  | 'kid'
+  | 'custom';
+
 export interface Workout {
   id: string;
   name: string;
   description: string;
-  category: 'free' | 'endurance' | 'intervals' | 'ftp-test' | 'kid' | 'custom';
+  category: WorkoutCategory;
   steps: WorkoutStep[];
 }
 
@@ -250,7 +270,7 @@ export type CameraMode = 'chase' | 'cockpit' | 'scenic';
 
 export interface GhostConfig {
   enabled: boolean;
-  source: 'last-ride' | 'dad-handicap';
+  source: 'last-ride' | 'pr-ride' | 'dad-handicap';
   handicapPct: number; // e.g., 75% means ghost runs at 75% of Dad's power/speed
   sourceRideId?: string;
   label: string;
@@ -262,26 +282,53 @@ export interface BleTelemetry {
   resistancePct: number | null;
   hrBpm: number | null;
   bridgeConnected: boolean;
-  bridgeSource: 'ftms' | 'cycling-power' | 'simulator' | 'none';
+  bridgeSource: 'ftms' | 'cycling-power' | 'qz-ws' | 'simulator' | 'none';
   bridgeFirmware: string | null;
   hrConnected: boolean;
-  hrSource: 'ble-hr' | 'simulator' | 'none';
+  hrSource: 'ble-hr' | 'qz-ws' | 'simulator' | 'none';
   lastPowerAt: number | null;
   lastCadenceAt: number | null;
   lastResistanceAt: number | null;
   lastHrAt: number | null;
   stale: boolean;
   reconnecting: boolean;
+  hrReconnecting?: boolean;
+}
+
+export interface StravaLocalOAuthCredentials {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  accessToken?: string;
+  expiresAt?: number;
+}
+
+export interface IntervalsIcuCredentials {
+  athleteId: string;
+  apiKey: string;
+}
+
+export interface AudioCueSettings {
+  muted: boolean;
+  volume: number;          // 0..1
+  voiceEnabled: boolean;   // Web Speech API step announcements
+  outOfZoneNudge: boolean; // Subtle audio nudge when sustained out of workout zone
 }
 
 export interface AppSettings {
   activeProfileId: string;
   garminStravaAutoSync: boolean;
   stravaAccessToken: string;
+  stravaLocalOAuth?: StravaLocalOAuthCredentials;
+  intervalsIcu?: IntervalsIcuCredentials;
+  qzWebSocketUrl?: string;
+  favoriteRouteIds?: string[];
   weather: WeatherPreset;
   timeOfDay: TimeOfDayPreset;
   cameraMode: CameraMode;
   difficultyPct: number;
+  hudOnlyMode?: boolean;
+  audioCues?: AudioCueSettings;
 }
 
 export interface BadgeDef {

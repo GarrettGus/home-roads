@@ -13,6 +13,8 @@ import {
   WeatherPreset,
   WorldBake,
   Workout,
+  WorkoutCategory,
+  WorkoutStep,
 } from './types';
 import { ActiveRideCheckpoint, DEFAULT_SETTINGS, localStore, newestFirst } from './storage/db';
 import { BluetoothManager } from './ble/bluetooth';
@@ -28,15 +30,43 @@ import {
   startRepairDownloads,
 } from './world/baker';
 import { preparedCinematicWorld } from './world/cinematic/assets';
-import { parseCustomWorkoutSteps } from './engine/workoutSteps';
+import {
+  filterWorkouts,
+  getWorkoutDurationSec,
+  parseCustomWorkoutSteps,
+  parseWorkoutFile,
+  WORKOUT_CATEGORY_LABELS,
+  WorkoutDurationFilter,
+} from './engine/workoutSteps';
+import {
+  filterAndSortRoutes,
+  requiresParentStartGate,
+  RouteFilterKind,
+} from './engine/libraryFilters';
+import { shouldDefaultLoopRoute } from './engine/physics';
 import { pickGhostRide } from './engine/ghost';
+import {
+  buildMonthlyCalendar,
+  computeProfilePrs,
+  computeRideAnalytics,
+  detectNewRidePrs,
+  getPrBadgesForRide,
+  getRideOutputKj,
+  NewPrAchievement,
+  STANDARD_PR_DURATIONS_MIN,
+} from './engine/analytics';
+import { DEFAULT_AUDIO_SETTINGS } from './audio';
 import {
   encodeRideToFit,
   encodeRideToGpx,
   parseFitToRoute,
   parseGpxToRoute,
 } from './engine/fitCodec';
-import { uploadFitToStrava } from './engine/stravaUpload';
+import {
+  uploadFitToIntervalsIcu,
+  uploadFitToStrava,
+  uploadFitToStravaWithAutoRefresh,
+} from './engine/stravaUpload';
 import {
   clearStravaOAuthReturnFromUrl,
   consumeStravaOAuthReturn,
@@ -55,10 +85,16 @@ import {
   buildFrielHrZones,
   computeWeeklySummary,
   DEFAULT_POWER_ZONES,
+  getPowerZone,
 } from './engine/zones';
-import { BADGE_DEFINITIONS, computeStreakDays } from './data/presets';
+import { BADGE_DEFINITIONS, computeStreakDays, DEFAULT_WORKOUTS } from './data/presets';
 import { RideController, RideFinishResult } from './ui/rideController';
-import { MAP_REGIONS, MapRouteDrawer } from './ui/mapDrawer';
+import {
+  MAP_REGIONS,
+  MapRouteDrawer,
+  NominatimResult,
+  searchNominatimLocation,
+} from './ui/mapDrawer';
 import {
   buildElevationSparklineSvg,
   distUnit,
@@ -72,6 +108,12 @@ import {
   triggerBinaryDownload,
   triggerTextDownload,
 } from './ui/format';
+import {
+  buildElevationTelemetrySvg,
+  buildMetricTelemetrySvg,
+  buildPowerTelemetrySvg,
+  buildWorkoutProfileSvg,
+} from './ui/charts';
 
 type TabId = 'routes' | 'preride' | 'weekly' | 'workouts' | 'profiles';
 
@@ -111,6 +153,8 @@ class HomeRoadsApp {
 
   private selectedRouteId = 'st-anthony-commute';
   private selectedWorkoutId = 'free-ride';
+  private freeRideTargetMin = 0; // 0 = open (no countdown timer)
+  private loopRouteOverride: boolean | null = null;
   private ghostConfig: GhostConfig = {
     enabled: false,
     source: 'last-ride',
@@ -124,11 +168,47 @@ class HomeRoadsApp {
   /** What the rider last asked to open; an earlier one still loading is dropped. */
   private opening: string | null = null;
   private pendingCheckpoint: ActiveRideCheckpoint | null = null;
-  private lastRideFinish: RideFinishResult | null = null;
+  private lastRideFinish: (RideFinishResult & { newPrs: NewPrAchievement[] }) | null = null;
+  private detailRide: Ride | null = null;
+  private calendarYear = new Date().getFullYear();
+  private calendarMonth = new Date().getMonth();
+  private selectedCalendarDate: string | null = null;
   private showCreditsModal = false;
   private showImportDrawer = false;
   private statusToast: string | null = null;
   private toastTimer: number | null = null;
+
+  // Routes filter / search / map drawer search
+  private routeSearchQuery = '';
+  private routeFilter: RouteFilterKind = 'all';
+  private mapSearchResults: NominatimResult[] = [];
+  private mapSearchQuery = '';
+  private mapSearchBusy = false;
+
+  // Workouts filter & visual step builder state
+  private workoutCategoryFilter = 'all';
+  private workoutDurationFilter: WorkoutDurationFilter = 'all';
+  private workoutSearchQuery = '';
+  private builderWorkoutId: string | null = null;
+  private builderName = '';
+  private builderDescription = '';
+  private builderCategory: WorkoutCategory = 'custom';
+  private builderTargetMode: 'pct' | 'watts' = 'pct';
+  private builderSteps: WorkoutStep[] = [
+    { label: 'Warmup', durationSec: 240, targetFtpPct: 0.55, cadenceTarget: 85 },
+    { label: 'Tempo Block', durationSec: 720, targetFtpPct: 0.84, cadenceTarget: 90 },
+    { label: 'Cool Down', durationSec: 240, targetFtpPct: 0.48, cadenceTarget: 80 },
+  ];
+  private showRawJsonEditor = false;
+
+  // Parent Start Gate modal for kid profiles with requireParentStart=true
+  private parentGatePending: {
+    profile: Profile;
+    resume?: ActiveRideCheckpoint;
+    a: number;
+    b: number;
+    error: string | null;
+  } | null = null;
 
   private telemetry: BleTelemetry = this.ble.telemetry;
   private signalTimer: number | null = null;
@@ -207,9 +287,12 @@ class HomeRoadsApp {
     const stageEl = this.root.querySelector('#ride-stage') as HTMLElement;
     this.rideController = new RideController(stageEl, this.ble, this.resistanceMap, {
       onFinish: async (res) => {
+        const priorRides = this.rides.slice();
+        const newPrs = detectNewRidePrs(res.ride, priorRides, this.routes);
         await this.reloadRides();
+        void this.persistProfilePrs(res.ride.profileId);
         this.pendingCheckpoint = null;
-        this.lastRideFinish = res;
+        this.lastRideFinish = { ...res, newPrs };
         this.render();
       },
       onExitFlyThrough: () => {
@@ -277,7 +360,7 @@ class HomeRoadsApp {
       if (oauthReturn?.kind !== 'connected' || !status.connected) return;
       // A late answer must not pop up over a ride or rebuild an open modal.
       const busy =
-        this.lastRideFinish || this.showCreditsModal || this.root.querySelector('#ride-stage')?.classList.contains('active');
+        this.lastRideFinish || this.detailRide || this.showCreditsModal || this.root.querySelector('#ride-stage')?.classList.contains('active');
       if (busy) return;
       const who = status.athleteName ? ` as ${status.athleteName}` : '';
       this.toast(`Connected to Strava${who}. Access tokens refresh automatically.`);
@@ -462,16 +545,84 @@ class HomeRoadsApp {
     this.ensureBaked(route, mode, pmtilesFile).catch(() => {});
   }
 
-  private async launchRide(resume?: ActiveRideCheckpoint): Promise<void> {
+  private get effectiveLoopRoute(): boolean {
+    if (this.loopRouteOverride !== null) return this.loopRouteOverride;
+    const wk = this.activeProfile?.kidMode ? this.workouts[0] : this.selectedWorkout;
+    return shouldDefaultLoopRoute(this.selectedRoute, wk, this.activeProfile);
+  }
+
+  private async persistProfilePrs(profileId: string): Promise<void> {
+    try {
+      const prs = computeProfilePrs(this.rides, this.routes, profileId);
+      await localStore.saveProfilePrCache(profileId, prs);
+    } catch (err) {
+      console.warn('Could not persist PR summary cache', err);
+    }
+  }
+
+  private static readonly BUILTIN_WORKOUT_IDS = new Set(DEFAULT_WORKOUTS.map((w) => w.id));
+
+  private getFavoriteRouteSet(): Set<string> {
+    const ids = new Set<string>(this.settings.favoriteRouteIds || []);
+    try {
+      const raw = localStorage.getItem('home-roads-favorite-routes-v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const id of parsed) if (typeof id === 'string') ids.add(id);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return ids;
+  }
+
+  private async toggleFavoriteRoute(routeId: string): Promise<void> {
+    const favs = this.getFavoriteRouteSet();
+    if (favs.has(routeId)) favs.delete(routeId);
+    else favs.add(routeId);
+    const list = [...favs];
+    this.settings.favoriteRouteIds = list;
+    try {
+      localStorage.setItem('home-roads-favorite-routes-v1', JSON.stringify(list));
+    } catch {
+      // ignore
+    }
+    await localStore.saveSettings(this.settings);
+    this.render();
+  }
+
+  private async launchRide(resume?: ActiveRideCheckpoint, parentApproved = false): Promise<void> {
+    // Unlock Web Audio synchronously within the user gesture before any await
+    this.rideController.unlockAudio();
+
     const route = resume
       ? this.routes.find((r) => r.id === resume.routeId) || this.selectedRoute
       : this.selectedRoute;
     const profile = resume
       ? this.profiles.find((p) => p.id === resume.profileId) || this.activeProfile
       : this.activeProfile;
+
+    if (!parentApproved && requiresParentStartGate(profile)) {
+      const a = 3 + Math.floor(Math.random() * 7);
+      const b = 4 + Math.floor(Math.random() * 6);
+      this.parentGatePending = { profile, resume, a, b, error: null };
+      this.renderModal();
+      return;
+    }
     const workout = resume?.workoutId
       ? this.workouts.find((w) => w.id === resume.workoutId) || this.selectedWorkout
       : this.selectedWorkout;
+    const activeWorkout = profile.kidMode ? this.workouts[0] : workout;
+    const loopRoute =
+      this.loopRouteOverride !== null
+        ? this.loopRouteOverride
+        : shouldDefaultLoopRoute(route, activeWorkout, profile);
+    const targetDurationSec =
+      activeWorkout.steps.length === 0 && this.freeRideTargetMin > 0
+        ? this.freeRideTargetMin * 60
+        : null;
 
     // Auto-start desk simulator if no BLE bridge is connected yet so user can pedal immediately!
     if (!this.telemetry.bridgeConnected) {
@@ -487,7 +638,14 @@ class HomeRoadsApp {
           this.toast('Reading your earlier rides to find the ghost…');
           await this.rideIndexing;
         }
-        const pick = pickGhostRide(this.rides, this.profiles, route.id, profile.id, this.ghostConfig.source);
+        const pick = pickGhostRide(
+          this.rides,
+          this.profiles,
+          route.id,
+          profile.id,
+          this.ghostConfig.source,
+          route.lengthM
+        );
         try {
           if (pick) ghostSourceRide = (await localStore.getRide(pick.id)) ?? null;
         } catch (err) {
@@ -502,11 +660,14 @@ class HomeRoadsApp {
         profile,
         route,
         bake,
-        workout: profile.kidMode ? this.workouts[0] : workout,
+        workout: activeWorkout,
         ghost: this.ghostConfig,
         ghostSourceRide,
         settings: this.settings,
         resumeCheckpoint: resume,
+        loopRoute,
+        targetDurationSec,
+        hudOnlyMode: Boolean(this.settings.hudOnlyMode),
       });
     });
   }
@@ -631,19 +792,31 @@ class HomeRoadsApp {
     const p = this.activeProfile;
     const sel = this.selectedRoute;
     const selBake = this.bakes.get(sel.id);
+    const favs = this.getFavoriteRouteSet();
+    const visibleRoutes = filterAndSortRoutes(this.routes, {
+      search: this.routeSearchQuery,
+      filter: this.routeFilter,
+      favoriteIds: favs,
+    });
 
-    const routeCards = this.routes
-      .map((r) => {
-        const bake = this.bakes.get(r.id);
-        const isSel = r.id === sel.id;
-        return `
+    const routeCards =
+      visibleRoutes.length === 0
+        ? `<div class="card" style="grid-column:1/-1;"><p class="muted" style="margin:0;">No routes match your search or filter. Try clearing the search box or switching to All Routes.</p></div>`
+        : visibleRoutes
+            .map((r) => {
+              const bake = this.bakes.get(r.id);
+              const isSel = r.id === sel.id;
+              const isFav = favs.has(r.id);
+              const canDelete = r.source !== 'preset';
+              return `
           <div class="route-card ${isSel ? 'selected' : ''}" data-route-id="${r.id}">
             <div class="route-head">
               <div>
                 <div class="route-region">${escapeHtml(r.region)}</div>
                 <h3 class="route-title">${escapeHtml(r.name)}</h3>
               </div>
-              <div class="btn-row">
+              <div class="btn-row" style="align-items:center;">
+                <button class="fav-btn ${isFav ? 'active' : ''}" data-toggle-fav-route="${r.id}" title="${isFav ? 'Remove from favorites' : 'Add to favorites'}" aria-pressed="${isFav}">${isFav ? '★' : '☆'}</button>
                 ${r.kidFriendly ? '<span class="badge badge-sky">Kid Friendly</span>' : ''}
                 ${r.cinematic ? '<span class="badge badge-accent">Cinematic</span>' : bake ? `<span class="badge badge-sage">Cached · ${bake.mode === 'live-osm' ? 'Live OSM' : bake.mode === 'pmtiles' ? 'PMTiles' : 'OSM pack'}</span>` : '<span class="badge">Not Baked</span>'}
               </div>
@@ -668,11 +841,21 @@ class HomeRoadsApp {
               <button class="btn btn-sm ${isSel ? 'btn-primary' : ''}" data-select-route="${r.id}">${isSel ? 'Selected' : 'Select'}</button>
               <button class="btn btn-sm btn-sage" data-quick-ride="${r.id}">Ride Now</button>
               <button class="btn btn-sm" data-preview-route="${r.id}">Fly-Through</button>
+              ${canDelete ? `<button class="btn btn-sm btn-danger" data-delete-route="${r.id}" title="Delete this custom route">Delete</button>` : ''}
             </div>
           </div>
         `;
-      })
-      .join('');
+            })
+            .join('');
+
+    const filterButtons: Array<{ id: RouteFilterKind; label: string }> = [
+      { id: 'all', label: `All (${this.routes.length})` },
+      { id: 'favorites', label: `★ Favorites (${favs.size})` },
+      { id: 'kid', label: 'Kid Friendly' },
+      { id: 'custom', label: 'Custom / Imported' },
+      { id: 'real', label: 'Real Roads' },
+      { id: 'cinematic', label: 'Cinematic' },
+    ];
 
     return `
       <div class="page-header">
@@ -729,6 +912,18 @@ class HomeRoadsApp {
         }
       </div>
 
+      <div class="filter-bar">
+        <input id="route-search-input" class="input" style="max-width:290px;" placeholder="Search routes by name or region…" value="${escapeHtml(this.routeSearchQuery)}" />
+        <div class="filter-pills">
+          ${filterButtons
+            .map(
+              (f) =>
+                `<button class="filter-pill ${this.routeFilter === f.id ? 'active' : ''}" data-route-filter="${f.id}">${escapeHtml(f.label)}</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+
       <div class="route-list">${routeCards}</div>
     `;
   }
@@ -750,17 +945,45 @@ class HomeRoadsApp {
           <div>
             <h2>Draw a Route on OpenStreetMap</h2>
             <div class="btn-row" style="margin-bottom:8px;">
-              <select id="drawer-region-select" class="select" style="max-width:250px;">
+              <input type="text" id="drawer-search-input" class="input" placeholder="Search city, park, or address (Nominatim)…" value="${escapeHtml(this.mapSearchQuery)}" style="flex:1;min-width:170px;" />
+              <button class="btn btn-sm" id="drawer-search-btn" ${this.mapSearchBusy ? 'disabled' : ''}>${this.mapSearchBusy ? 'Searching…' : 'Search'}</button>
+            </div>
+            ${
+              this.mapSearchResults.length > 0
+                ? `<div class="map-search-results" id="drawer-search-results">
+                    ${this.mapSearchResults
+                      .map(
+                        (res, idx) =>
+                          `<button class="map-search-result-btn" data-map-search-idx="${idx}">${escapeHtml(res.displayName)}</button>`
+                      )
+                      .join('')}
+                  </div>`
+                : ''
+            }
+            <div class="btn-row" style="margin-bottom:8px;">
+              <select id="drawer-region-select" class="select" style="max-width:220px;">
                 ${MAP_REGIONS.map((r, i) => `<option value="${i}">${escapeHtml(r.name)}</option>`).join('')}
               </select>
+              <button class="btn btn-sm" id="drawer-zoom-in" title="Zoom in">＋</button>
+              <button class="btn btn-sm" id="drawer-zoom-out" title="Zoom out">－</button>
+              <button class="btn btn-sm" id="drawer-pan-w" title="Pan West">←</button>
+              <button class="btn btn-sm" id="drawer-pan-n" title="Pan North">↑</button>
+              <button class="btn btn-sm" id="drawer-pan-s" title="Pan South">↓</button>
+              <button class="btn btn-sm" id="drawer-pan-e" title="Pan East">→</button>
               <button class="btn btn-sm" id="drawer-undo-btn">Undo</button>
               <button class="btn btn-sm" id="drawer-clear-btn">Clear</button>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;font-size:12px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" id="drawer-osrm-toggle" checked />
+                Snap to cycling roads (OSRM, falls back offline)
+              </label>
               <span class="mono muted" id="drawer-stats">0 pts · 0.00 mi</span>
             </div>
             <canvas id="map-drawer-canvas" class="map-drawer-canvas" width="600" height="320"></canvas>
             <div class="btn-row" style="margin-top:10px;">
               <input type="text" id="drawer-route-name" class="input" placeholder="Route name (e.g. River Loop)" style="flex:1;" />
-              <button class="btn btn-primary" id="drawer-save-btn">Save Drawn Route</button>
+              <button class="btn btn-primary" id="drawer-save-btn">Save Drawn Route (Real Elevation)</button>
             </div>
           </div>
         </div>
@@ -772,12 +995,23 @@ class HomeRoadsApp {
   private renderPreRideTab(): string {
     const p = this.activeProfile;
     const btSupported = BluetoothManager.isWebBluetoothSupported();
+    const hints = this.ble.getDeviceHints();
+    const qzState = this.ble.qzState;
+    const qzActive = qzState === 'connected' || qzState === 'connecting' || qzState === 'reconnecting';
+    const qzBadgeClass =
+      qzState === 'connected'
+        ? 'badge-sage'
+        : qzState === 'reconnecting' || qzState === 'connecting'
+        ? 'badge-accent'
+        : qzState === 'error'
+        ? 'badge-danger'
+        : '';
 
     return `
       <div class="page-header">
         <div>
           <h1>Pre-Ride Check &amp; Sensors</h1>
-          <p>Pair your ESP32 Peloton Bridge (read-only FTMS / Cycling Power) and Garmin Forerunner 955 heart rate broadcast, or run the built-in desk simulator.</p>
+          <p>Pair your ESP32 Peloton Bridge (read-only FTMS / Cycling Power) and Garmin Forerunner 955 heart rate broadcast, stream via QZ WebSocket (great for iPad/iOS Safari), or run the built-in desk simulator.</p>
         </div>
         <button class="btn btn-primary btn-lg" id="preride-start-btn">Start Riding →</button>
       </div>
@@ -789,7 +1023,7 @@ class HomeRoadsApp {
       <div class="split-layout">
         <div class="card">
           <h2>1. Bluetooth &amp; Live Signal Panel</h2>
-          <p class="muted">Subscribe to one feed (FTMS Indoor Bike Data <code>0x2AD2</code> primary, Cycling Power <code>0x2A63</code> fallback). Bridge firmware and last-update age appear live below so a dead sensor is obvious.</p>
+          <p class="muted">Subscribe to one feed (FTMS Indoor Bike Data <code>0x2AD2</code> primary, Cycling Power <code>0x2A63</code> fallback). Bridge &amp; HR auto-reconnect with exponential backoff on dropout.</p>
 
           <div class="btn-row" style="margin:12px 0;">
             <button class="btn btn-primary" id="ble-connect-bridge-btn" ${btSupported ? '' : 'disabled'}>Pair ESP32 Bridge (FTMS / CP)</button>
@@ -801,20 +1035,31 @@ class HomeRoadsApp {
           </div>
 
           ${
+            hints.bridgeName || hints.hrName
+              ? `<div class="muted" style="font-size:12px;margin-bottom:8px;">
+                  Last paired BLE:
+                  ${hints.bridgeName ? `<strong>${escapeHtml(hints.bridgeName)}</strong> (Bridge)` : ''}
+                  ${hints.bridgeName && hints.hrName ? ' · ' : ''}
+                  ${hints.hrName ? `<strong>${escapeHtml(hints.hrName)}</strong> (HR)` : ''}
+                </div>`
+              : ''
+          }
+
+          ${
             !btSupported
-              ? `<div class="callout callout-danger" style="margin-top:10px;">Web Bluetooth is not supported in this browser (e.g. iOS Safari). Use Chrome/Edge on your MacBook Air, the Capacitor iPad shell, or click <strong>Use Built-In Bridge Simulator</strong> above to ride right now.</div>`
+              ? `<div class="callout callout-danger" style="margin-top:10px;">Web Bluetooth is not supported in this browser (e.g. iOS Safari). Use <strong>WebSocket / QZ (QDomyos-Zwift)</strong> below, Chrome/Edge on your MacBook Air, or click <strong>Use Built-In Bridge Simulator</strong> above to ride right now.</div>`
               : ''
           }
 
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:12px;">
             <span class="badge ${this.telemetry.bridgeConnected ? 'badge-sage' : ''}" id="sig-bridge-badge">
-              Bridge: ${this.telemetry.bridgeConnected ? this.telemetry.bridgeSource.toUpperCase() : 'Disconnected'}
+              Bridge: ${this.telemetry.bridgeConnected ? this.telemetry.bridgeSource.toUpperCase() : this.telemetry.reconnecting ? 'Reconnecting…' : 'Disconnected'}
             </span>
             <span class="badge" id="sig-fw-badge">
               Firmware: ${escapeHtml(this.telemetry.bridgeFirmware || '—')}
             </span>
-            <span class="badge ${this.telemetry.hrConnected ? 'badge-sky' : ''}" id="sig-hr-badge">
-              HR: ${this.telemetry.hrConnected ? this.telemetry.hrSource : 'Not paired'}
+            <span class="badge ${this.telemetry.hrConnected ? 'badge-sky' : this.telemetry.hrReconnecting ? 'badge-accent' : ''}" id="sig-hr-badge">
+              HR: ${this.telemetry.hrConnected ? this.telemetry.hrSource : this.telemetry.hrReconnecting ? 'Reconnecting…' : 'Not paired'}
             </span>
           </div>
 
@@ -839,6 +1084,21 @@ class HomeRoadsApp {
               <div class="signal-val" id="sig-hr-val">--</div>
               <div class="signal-age" id="sig-hr-age">Optional</div>
             </div>
+          </div>
+
+          <div class="qz-panel">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <h3 style="margin:0;">WebSocket / QZ (QDomyos-Zwift) Telemetry</h3>
+              <span class="badge ${qzBadgeClass}" id="qz-ws-status-badge">QZ: ${qzState}</span>
+            </div>
+            <p class="muted" style="margin:0 0 8px;font-size:12px;">
+              Stream live JSON frames (watts, cadence, resistance, HR) from QDomyos-Zwift or a local WebSocket relay — works in iPad / iOS Safari without Web Bluetooth.
+            </p>
+            <div class="btn-row">
+              <input id="qz-ws-url-input" class="input mono" style="flex:1;min-width:210px;" placeholder="ws://192.168.1.50:7681 or wss://..." value="${escapeHtml(this.settings.qzWebSocketUrl || this.ble.qzUrl || '')}" />
+              <button class="btn ${qzActive ? 'btn-danger' : 'btn-primary'} btn-sm" id="qz-ws-toggle-btn">${qzActive ? 'Disconnect QZ' : 'Connect WebSocket'}</button>
+            </div>
+            ${this.ble.qzError ? `<div class="muted" style="color:#fca5a5;font-size:12px;margin-top:6px;">${escapeHtml(this.ble.qzError)}</div>` : ''}
           </div>
 
           ${
@@ -889,9 +1149,68 @@ class HomeRoadsApp {
                     .join('')}
                 </select>
               </div>
+              ${
+                this.selectedWorkout.steps.length === 0
+                  ? `
+                  <div class="field">
+                    <label for="pre-free-duration-select">Free Ride Timer (Optional Time Remaining)</label>
+                    <select id="pre-free-duration-select" class="select">
+                      <option value="0" ${this.freeRideTargetMin === 0 ? 'selected' : ''}>Open Ride (no countdown)</option>
+                      <option value="10" ${this.freeRideTargetMin === 10 ? 'selected' : ''}>10 Minutes</option>
+                      <option value="15" ${this.freeRideTargetMin === 15 ? 'selected' : ''}>15 Minutes</option>
+                      <option value="20" ${this.freeRideTargetMin === 20 ? 'selected' : ''}>20 Minutes</option>
+                      <option value="30" ${this.freeRideTargetMin === 30 ? 'selected' : ''}>30 Minutes</option>
+                      <option value="45" ${this.freeRideTargetMin === 45 ? 'selected' : ''}>45 Minutes</option>
+                      <option value="60" ${this.freeRideTargetMin === 60 ? 'selected' : ''}>60 Minutes</option>
+                    </select>
+                  </div>
+                `
+                  : ''
+              }
             `
               : `<div class="callout callout-sky"><strong>Kid Mode Active (${escapeHtml(p.name)}):</strong> Zones and shift cues are hidden. Big friendly speed, destination progress bar, and an obvious STOP button are enabled.</div>`
           }
+
+          <div class="card-subtle" style="margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;cursor:pointer;">
+              <input type="checkbox" id="pre-loop-toggle" ${this.effectiveLoopRoute ? 'checked' : ''} />
+              Loop Route / Endless Free Ride
+            </label>
+            <div class="muted" style="font-size:12px;">
+              ${
+                this.loopRouteOverride === null && shouldDefaultLoopRoute(this.selectedRoute, p.kidMode ? this.workouts[0] : this.selectedWorkout, p)
+                  ? 'Auto-enabled because this structured workout is longer than one lap of the route.'
+                  : 'Wrap seamlessly at the finish arch instead of auto-ending the ride.'
+              }
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;cursor:pointer;margin-top:4px;">
+              <input type="checkbox" id="pre-hudonly-toggle" ${this.settings.hudOnlyMode ? 'checked' : ''} />
+              Entertainment / HUD-Only Mode
+            </label>
+            <div class="muted" style="font-size:12px;">
+              Pauses 3D WebGL rendering to show a spacious metrics &amp; Power Zone dashboard alongside YouTube or shows (1 Hz recording stays active).
+            </div>
+            ${
+              !p.kidMode
+                ? `
+                <div style="border-top:1px solid var(--border);padding-top:8px;margin-top:2px;display:flex;flex-wrap:wrap;gap:12px;font-size:12px;">
+                  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                    <input type="checkbox" id="pre-audio-enabled" ${!(this.settings.audioCues?.muted) ? 'checked' : ''} />
+                    Audio Cues (3-2-1 &amp; transitions)
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                    <input type="checkbox" id="pre-audio-voice" ${this.settings.audioCues?.voiceEnabled ?? true ? 'checked' : ''} />
+                    Voice Step Announcements
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                    <input type="checkbox" id="pre-audio-nudge" ${this.settings.audioCues?.outOfZoneNudge ? 'checked' : ''} />
+                    Out-of-Zone Nudge
+                  </label>
+                </div>
+              `
+                : ''
+            }
+          </div>
 
           <div class="field">
             <label>Hill Difficulty Scale: <strong class="mono" id="pre-diff-val">${this.settings.difficultyPct}%</strong> (50% = gentler hills, 100% = real grade, 150% = extra climb)</label>
@@ -934,6 +1253,7 @@ class HomeRoadsApp {
                     <label for="pre-ghost-source">Ghost Source</label>
                     <select id="pre-ghost-source" class="select">
                       <option value="last-ride" ${this.ghostConfig.source === 'last-ride' ? 'selected' : ''}>Your Last Ride on Route</option>
+                      <option value="pr-ride" ${this.ghostConfig.source === 'pr-ride' ? 'selected' : ''}>PR Ghost (Fastest Ride on Route)</option>
                       <option value="dad-handicap" ${this.ghostConfig.source === 'dad-handicap' ? 'selected' : ''}>Dad's Ghost (with handicap)</option>
                     </select>
                   </div>
@@ -948,7 +1268,7 @@ class HomeRoadsApp {
           </div>
 
           <button class="btn btn-primary btn-lg" id="preride-start-btn-2" style="width:100%;margin-top:16px;">
-            Launch 3D Ride →
+            ${this.settings.hudOnlyMode ? 'Launch HUD-Only Ride →' : 'Launch 3D Ride →'}
           </button>
         </div>
       </div>
@@ -999,12 +1319,70 @@ class HomeRoadsApp {
     }).join('');
 
     const deltaDist = p.units === 'metric' ? summary.deltaDistanceM / 1000 : summary.deltaDistanceM / 1609.344;
+    const prs = computeProfilePrs(this.rides, this.routes, p.id);
+    const routePrList = Object.values(prs.routePrs);
+    const cal = buildMonthlyCalendar(this.rides, p.id, this.calendarYear, this.calendarMonth);
+    const selectedDayCell = this.selectedCalendarDate
+      ? cal.cells.find((c) => c.dateKey === this.selectedCalendarDate) ?? null
+      : null;
+
+    const durationPrCards = STANDARD_PR_DURATIONS_MIN.map((mins) => {
+      const entry = prs.durationPrs[mins];
+      if (!entry) {
+        return `
+          <div class="pr-tile empty">
+            <div class="pr-tile-lbl">${mins}-Min PR</div>
+            <div class="pr-tile-val muted">—</div>
+            <div class="pr-tile-sub">Ride ${mins}+ min</div>
+          </div>
+        `;
+      }
+      return `
+        <button class="pr-tile" data-open-ride="${entry.rideId}" title="Open PR ride (${escapeHtml(entry.routeName)})">
+          <div class="pr-tile-lbl">🏆 ${mins}-Min PR</div>
+          <div class="pr-tile-val">${Math.round(entry.outputKj)} kJ</div>
+          <div class="pr-tile-sub">${entry.avgWatts} W · ${new Date(entry.date).toLocaleDateString()}</div>
+        </button>
+      `;
+    }).join('');
+
+    const calendarCellsHtml = cal.cells
+      .map((cell) => {
+        const hasRides = cell.rides.length > 0;
+        const isSelected = cell.dateKey === this.selectedCalendarDate;
+        const intensity = hasRides
+          ? cell.totalOutputKj >= 350
+            ? 'lvl-3'
+            : cell.totalOutputKj >= 150
+            ? 'lvl-2'
+            : 'lvl-1'
+          : '';
+        const tooltip = hasRides
+          ? `${cell.dateKey}: ${cell.rides.length} ${cell.rides.length === 1 ? 'ride' : 'rides'} · ${formatDuration(cell.totalDurationSec)} · ${Math.round(cell.totalOutputKj)} kJ`
+          : cell.dateKey;
+        return `
+          <button
+            class="calendar-cell ${cell.inCurrentMonth ? '' : 'other-month'} ${cell.isToday ? 'today' : ''} ${hasRides ? 'ridden ' + intensity : ''} ${isSelected ? 'selected' : ''}"
+            data-cal-date="${cell.dateKey}"
+            title="${escapeHtml(tooltip)}"
+          >
+            <span class="calendar-day-num">${cell.dayOfMonth}</span>
+            ${
+              hasRides
+                ? `<span class="calendar-day-kj">${Math.round(cell.totalOutputKj)} kJ</span>
+                   <span class="calendar-day-dur">${Math.round(cell.totalDurationSec / 60)}m</span>`
+                : ''
+            }
+          </button>
+        `;
+      })
+      .join('');
 
     return `
       <div class="page-header">
         <div>
           <h1>Weekly Check-In — ${escapeHtml(p.name)}</h1>
-          <p>Lightweight weekly summary of rides, time, distance, average power, and Friel LTHR (${p.lthrBpm} bpm) zone balance compared to last week.</p>
+          <p>Weekly training balance, monthly workout calendar, personal records, and detailed telemetry graphs for every recorded ride.</p>
         </div>
         <div class="btn-row">
           ${profileRides.length === 0 && !this.rideIndexing ? `<button class="btn" id="seed-sample-week-btn">Load Sample Week to Preview</button>` : ''}
@@ -1034,6 +1412,98 @@ class HomeRoadsApp {
         </div>
       </div>
 
+      <div class="card" style="margin-bottom:20px;">
+        <div class="calendar-header">
+          <div>
+            <h2 style="margin:0;">Monthly Workout Calendar</h2>
+            <div class="muted" style="margin-top:2px;">
+              ${cal.riddenDaysCount} ridden ${cal.riddenDaysCount === 1 ? 'day' : 'days'} · ${cal.totalRides} ${cal.totalRides === 1 ? 'ride' : 'rides'} · ${cal.totalMinutes} min · ${Math.round(cal.totalOutputKj)} kJ
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="cal-prev-btn" aria-label="Previous month">‹ Prev</button>
+            <strong class="mono" style="min-width:136px;text-align:center;">${escapeHtml(cal.monthLabel)}</strong>
+            <button class="btn btn-sm" id="cal-next-btn" aria-label="Next month">Next ›</button>
+            <button class="btn btn-sm" id="cal-today-btn">Today</button>
+          </div>
+        </div>
+        <div class="calendar-weekdays">
+          <span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span>
+        </div>
+        <div class="calendar-grid">${calendarCellsHtml}</div>
+        ${
+          selectedDayCell
+            ? `
+            <div class="calendar-day-detail">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                <strong>${escapeHtml(selectedDayCell.dateKey)} — ${selectedDayCell.rides.length} ${selectedDayCell.rides.length === 1 ? 'ride' : 'rides'}</strong>
+                <span class="mono muted">${formatDuration(selectedDayCell.totalDurationSec)} · ${Math.round(selectedDayCell.totalOutputKj)} kJ · ${formatDistance(selectedDayCell.totalDistanceM, p.units, 2)} ${distUnit(p.units)}</span>
+              </div>
+              ${
+                selectedDayCell.rides.length === 0
+                  ? `<div class="muted">Rest day — no rides recorded.</div>`
+                  : `<div style="display:flex;flex-direction:column;gap:6px;">
+                      ${selectedDayCell.rides
+                        .map(
+                          (r) => `
+                        <button class="calendar-ride-row" data-open-ride="${r.id}">
+                          <span><strong>${escapeHtml(r.routeName)}</strong>${r.workoutName ? ` · <span class="badge">${escapeHtml(r.workoutName)}</span>` : ''}</span>
+                          <span class="mono">${formatDuration(r.durationSec)} · ${Math.round(getRideOutputKj(r))} kJ · ${r.avgPowerW} W</span>
+                        </button>
+                      `
+                        )
+                        .join('')}
+                    </div>`
+              }
+            </div>
+          `
+            : `<div class="muted" style="margin-top:10px;font-size:12px;">Click or hover any day to inspect daily output and open rides.</div>`
+        }
+      </div>
+
+      <div class="card" style="margin-bottom:20px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+          <div>
+            <h2 style="margin:0;">Personal Records (PRs)</h2>
+            <div class="muted">Peloton-style standard duration best outputs (rolling kJ) &amp; Route PRs.</div>
+          </div>
+        </div>
+        <div class="pr-grid">${durationPrCards}</div>
+        ${
+          routePrList.length > 0
+            ? `
+            <h3 style="margin:16px 0 8px;">Route PRs</h3>
+            <div style="overflow-x:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Route</th><th>Best Time</th><th>Highest Output</th></tr>
+                </thead>
+                <tbody>
+                  ${routePrList
+                    .map(
+                      (rp) => `
+                    <tr>
+                      <td><strong>${escapeHtml(rp.routeName)}</strong></td>
+                      <td class="mono">${
+                        rp.bestTimeSec != null && rp.bestTimeRideId
+                          ? `<button class="link-btn mono" data-open-ride="${rp.bestTimeRideId}">⏱ ${formatDuration(rp.bestTimeSec)}</button>`
+                          : '<span class="muted">Complete route</span>'
+                      }</td>
+                      <td class="mono">
+                        <button class="link-btn mono" data-open-ride="${rp.bestOutputRideId}">⚡ ${Math.round(rp.bestOutputKj)} kJ</button>
+                      </td>
+                    </tr>
+                  `
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+            : ''
+        }
+      </div>
+
       <div class="grid-2" style="margin-bottom:20px;">
         <div class="card">
           <h2>Heart Rate Zones (Friel · LTHR ${p.lthrBpm} bpm)</h2>
@@ -1041,14 +1511,17 @@ class HomeRoadsApp {
           ${hrBars}
         </div>
         <div class="card">
-          <h2>Power Zones (FTP ${p.ftpW} W)</h2>
-          <p class="muted" style="margin-bottom:14px;">Self-consistent Peloton bridge watts by training band.</p>
+          <h2>Power Zones (7-Zone · FTP ${p.ftpW} W)</h2>
+          <p class="muted" style="margin-bottom:14px;">Standard Coggan / Peloton 7-zone training distribution.</p>
           ${pwBars}
         </div>
       </div>
 
       <div class="card">
-        <h2>Recorded Rides &amp; FIT / Strava Export</h2>
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+          <h2 style="margin:0;">Recorded Rides &amp; FIT / Strava Export</h2>
+          <span class="muted" style="font-size:12px;">Click any ride row for telemetry graphs, NP/IF/TSS, or delete.</span>
+        </div>
         ${this.rideIndexingNote()}
         ${
           profileRides.length === 0 && this.rideIndexing
@@ -1064,6 +1537,7 @@ class HomeRoadsApp {
                     <th>Route</th>
                     <th>Time</th>
                     <th>Distance</th>
+                    <th>Output</th>
                     <th>Avg Power</th>
                     <th>Avg HR</th>
                     <th>Exports</th>
@@ -1071,13 +1545,20 @@ class HomeRoadsApp {
                 </thead>
                 <tbody>
                   ${profileRides
-                    .map(
-                      (r) => `
-                    <tr>
+                    .map((r) => {
+                      const prBadges = getPrBadgesForRide(r.id, prs);
+                      const kj = Math.round(getRideOutputKj(r));
+                      return `
+                    <tr class="clickable-row" data-open-ride="${r.id}" title="Click to inspect telemetry graphs & details">
                       <td class="mono">${new Date(r.startTime).toLocaleDateString()}</td>
-                      <td><strong>${escapeHtml(r.routeName)}</strong>${r.workoutName ? ` <span class="badge">${escapeHtml(r.workoutName)}</span>` : ''}</td>
+                      <td>
+                        <strong>${escapeHtml(r.routeName)}</strong>
+                        ${r.workoutName ? ` <span class="badge">${escapeHtml(r.workoutName)}</span>` : ''}
+                        ${prBadges.length > 0 ? ` <span class="badge badge-accent">🏆 ${prBadges.length === 1 ? escapeHtml(prBadges[0]) : `${prBadges.length} PRs`}</span>` : ''}
+                      </td>
                       <td class="mono">${formatDuration(r.durationSec)}</td>
                       <td class="mono">${formatDistance(r.distanceM, p.units, 2)} ${distUnit(p.units)}</td>
+                      <td class="mono" style="color:var(--sky);font-weight:700;">${kj} kJ</td>
                       <td class="mono">${r.avgPowerW} W</td>
                       <td class="mono">${r.avgHrBpm != null ? `${r.avgHrBpm} bpm` : '—'}</td>
                       <td>
@@ -1085,11 +1566,12 @@ class HomeRoadsApp {
                           <button class="btn btn-sm btn-primary" data-export-fit="${r.id}">.FIT</button>
                           <button class="btn btn-sm" data-export-gpx="${r.id}">.GPX</button>
                           <button class="btn btn-sm" data-export-strava="${r.id}">Strava</button>
+                          <button class="btn btn-sm" data-export-intervals="${r.id}">Intervals</button>
                         </div>
                       </td>
                     </tr>
-                  `
-                    )
+                  `;
+                    })
                     .join('')}
                 </tbody>
               </table>
@@ -1110,55 +1592,226 @@ class HomeRoadsApp {
   private renderWorkoutsTab(): string {
     const p = this.activeProfile;
     const resCells = this.resistanceMap.getTable();
+    const filteredWorkouts = filterWorkouts(this.workouts, {
+      category: this.workoutCategoryFilter,
+      duration: this.workoutDurationFilter,
+      search: this.workoutSearchQuery,
+    });
+
+    const categoryPills: Array<{ id: string; label: string }> = [
+      { id: 'all', label: `All (${this.workouts.length})` },
+      { id: 'pze', label: 'PZ Endurance' },
+      { id: 'pz', label: 'Power Zone' },
+      { id: 'pz-max', label: 'PZ Max' },
+      { id: 'hiit', label: 'Tabata / HIIT' },
+      { id: 'climb', label: 'Climb' },
+      { id: 'low-impact', label: 'Low Impact' },
+      { id: 'warmup-cooldown', label: 'Warmup / Cooldown' },
+      { id: 'ftp-test', label: 'FTP Test' },
+      { id: 'custom', label: 'Custom / Imported' },
+    ];
+
+    const durationPills: Array<{ id: WorkoutDurationFilter; label: string }> = [
+      { id: 'all', label: 'Any Length' },
+      { id: '15', label: '≤15m' },
+      { id: '20', label: '20m' },
+      { id: '30', label: '30m' },
+      { id: '45', label: '45m' },
+      { id: '60', label: '60m+' },
+    ];
+
+    const workoutCardsHtml =
+      filteredWorkouts.length === 0
+        ? `<div class="card-subtle" style="grid-column:1/-1;"><span class="muted">No workouts match these filters. Try switching category or duration back to All.</span></div>`
+        : filteredWorkouts
+            .map((w) => {
+              const dur = getWorkoutDurationSec(w);
+              const isSelected = w.id === this.selectedWorkoutId;
+              const isBuiltin = HomeRoadsApp.BUILTIN_WORKOUT_IDS.has(w.id);
+              const catLabel = WORKOUT_CATEGORY_LABELS[w.category] || w.category;
+              return `
+                <div class="workout-card ${isSelected ? 'selected' : ''}">
+                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                    <div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <strong>${escapeHtml(w.name)}</strong>
+                      </div>
+                      <div class="btn-row" style="margin-top:4px;gap:5px;">
+                        <span class="badge">${dur > 0 ? formatDuration(dur) : 'Open'}</span>
+                        <span class="badge ${w.category === 'ftp-test' ? 'badge-accent' : w.category === 'pze' ? 'badge-sky' : w.category === 'pz-max' || w.category === 'hiit' ? 'badge-danger' : ''}">${escapeHtml(catLabel)}</span>
+                        ${!isBuiltin ? '<span class="badge badge-sage">Custom</span>' : ''}
+                      </div>
+                    </div>
+                  </div>
+                  ${buildWorkoutProfileSvg(w.steps, p.ftpW, p.powerZones)}
+                  <div class="muted" style="font-size:12px;">${escapeHtml(w.description)}</div>
+                  <div class="btn-row" style="margin-top:auto;">
+                    <button class="btn btn-sm ${isSelected ? 'btn-primary' : 'btn-sage'}" data-pick-workout="${w.id}">
+                      ${isSelected ? 'Selected' : 'Select & Ride'}
+                    </button>
+                    ${
+                      w.steps.length > 0
+                        ? `<button class="btn btn-sm" data-edit-workout="${w.id}">${isBuiltin ? 'Customize' : 'Edit'}</button>`
+                        : ''
+                    }
+                    ${
+                      !isBuiltin
+                        ? `<button class="btn btn-sm btn-danger" data-delete-workout="${w.id}">Delete</button>`
+                        : ''
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+
+    const builderTotalSec = this.builderSteps.reduce((s, st) => s + Math.max(0, st.durationSec), 0);
+    const builderRowsHtml = this.builderSteps
+      .map((st, idx) => {
+        const zone = getPowerZone(st.targetFtpPct * p.ftpW, p.ftpW, p.powerZones);
+        const mins = Math.floor(st.durationSec / 60);
+        const secs = st.durationSec % 60;
+        const pctVal = Math.round(st.targetFtpPct * 100);
+        const wattsVal = Math.round(st.targetFtpPct * p.ftpW);
+        return `
+          <div class="builder-step-row" style="border-left-color:${zone.color};" data-step-row="${idx}">
+            <input class="input" data-step-field="label" data-step-idx="${idx}" value="${escapeHtml(st.label)}" placeholder="Step name" aria-label="Step ${idx + 1} name" />
+            <div class="builder-mini-group" title="Duration (min : sec)">
+              <input class="input mono" type="number" min="0" max="180" style="width:52px;" data-step-field="min" data-step-idx="${idx}" value="${mins}" aria-label="Step ${idx + 1} minutes" />
+              <span>m</span>
+              <input class="input mono" type="number" min="0" max="59" style="width:48px;" data-step-field="sec" data-step-idx="${idx}" value="${secs}" aria-label="Step ${idx + 1} seconds" />
+              <span>s</span>
+            </div>
+            <div class="builder-mini-group" title="Target power (${this.builderTargetMode === 'watts' ? 'Watts' : '% FTP'}) · Z${zone.zone}">
+              <input class="input mono" type="number" min="${this.builderTargetMode === 'watts' ? 30 : 25}" max="${this.builderTargetMode === 'watts' ? 1200 : 250}" style="width:64px;" data-step-field="target" data-step-idx="${idx}" value="${this.builderTargetMode === 'watts' ? wattsVal : pctVal}" aria-label="Step ${idx + 1} target" />
+              <span class="mono" style="color:${zone.color};font-weight:700;">${this.builderTargetMode === 'watts' ? `W (Z${zone.zone})` : `% (${wattsVal}W)`}</span>
+            </div>
+            <div class="builder-mini-group" title="Optional target cadence (RPM)">
+              <input class="input mono" type="number" min="40" max="140" placeholder="rpm" style="width:60px;" data-step-field="cadence" data-step-idx="${idx}" value="${st.cadenceTarget ?? ''}" aria-label="Step ${idx + 1} cadence" />
+            </div>
+            <div class="btn-row" style="gap:4px;justify-content:flex-end;">
+              <button class="btn btn-sm" data-step-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="Move step up">↑</button>
+              <button class="btn btn-sm" data-step-down="${idx}" ${idx === this.builderSteps.length - 1 ? 'disabled' : ''} title="Move step down">↓</button>
+              <button class="btn btn-sm" data-step-dup="${idx}" title="Duplicate step">⧉</button>
+              <button class="btn btn-sm btn-danger" data-step-del="${idx}" ${this.builderSteps.length <= 1 ? 'disabled' : ''} title="Remove step">✕</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
 
     return `
       <div class="page-header">
         <div>
-          <h1>Workouts, FTP Test &amp; Learned Resistance Map</h1>
-          <p>Structured JSON intervals show an ERG-like target bar and up/down cues without ever writing resistance to the bike.</p>
+          <h1>Workouts, Visual Builder &amp; Learned Resistance Map</h1>
+          <p>Peloton-style Power Zone, Tabata/HIIT, Climb, and Low Impact library with 7-zone SVG profiles, .zwo/.mrc/.erg file import, and a visual step builder.</p>
+        </div>
+        <div class="btn-row">
+          <label class="btn btn-primary" style="cursor:pointer;">
+            + Import .zwo / .mrc / .erg / .json
+            <input type="file" id="workout-file-input" accept=".zwo,.mrc,.erg,.json" style="display:none;" />
+          </label>
         </div>
       </div>
 
-      <div class="split-layout">
-        <div class="card">
-          <h2>Structured Workouts</h2>
-          <div style="display:flex;flex-direction:column;gap:12px;margin-top:12px;">
-            ${this.workouts
-              .map((w) => {
-                const dur = w.steps.reduce((s, st) => s + st.durationSec, 0);
-                return `
-                  <div class="card-subtle" style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;">
-                    <div style="flex:1;min-width:220px;">
-                      <div style="display:flex;align-items:center;gap:8px;">
-                        <strong>${escapeHtml(w.name)}</strong>
-                        <span class="badge">${dur > 0 ? formatDuration(dur) : 'Open'}</span>
-                        ${w.category === 'ftp-test' ? '<span class="badge badge-accent">FTP Test</span>' : ''}
-                      </div>
-                      <div class="muted" style="margin-top:4px;">${escapeHtml(w.description)}</div>
-                    </div>
-                    <button class="btn btn-sm ${w.id === this.selectedWorkoutId ? 'btn-primary' : ''}" data-pick-workout="${w.id}">
-                      ${w.id === this.selectedWorkoutId ? 'Selected for Next Ride' : 'Select & Ride'}
-                    </button>
-                  </div>
-                `;
-              })
+      <div class="card" style="margin-bottom:20px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+          <h2 style="margin:0;">Structured Workout Library (${filteredWorkouts.length} shown)</h2>
+          <input id="workout-search-input" class="input" style="max-width:260px;" placeholder="Search workouts…" value="${escapeHtml(this.workoutSearchQuery)}" />
+        </div>
+
+        <div class="filter-bar" style="margin-bottom:10px;">
+          <div class="filter-pills">
+            ${categoryPills
+              .map(
+                (c) =>
+                  `<button class="filter-pill ${this.workoutCategoryFilter === c.id ? 'active' : ''}" data-wk-cat="${c.id}">${escapeHtml(c.label)}</button>`
+              )
               .join('')}
           </div>
+        </div>
+        <div class="filter-bar" style="margin-bottom:14px;">
+          <span class="muted" style="font-size:12px;font-weight:700;">Duration:</span>
+          <div class="filter-pills">
+            ${durationPills
+              .map(
+                (d) =>
+                  `<button class="filter-pill ${this.workoutDurationFilter === d.id ? 'active' : ''}" data-wk-dur="${d.id}">${escapeHtml(d.label)}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
 
-          <h3 style="margin-top:20px;">Add Custom JSON Workout</h3>
-          <div class="field">
-            <label for="custom-wk-name">Workout Name</label>
-            <input id="custom-wk-name" class="input" placeholder="e.g. 20m Tempo Commute" />
+        <div class="workout-grid">${workoutCardsHtml}</div>
+      </div>
+
+      <div class="split-layout">
+        <div class="card" id="visual-builder-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <h2 style="margin:0;">${this.builderWorkoutId ? 'Edit Custom Workout' : 'Visual Workout Step Builder'}</h2>
+              <div class="muted" style="font-size:12px;">Total: <strong class="mono">${formatDuration(builderTotalSec)}</strong> · ${this.builderSteps.length} steps · FTP ${p.ftpW} W</div>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-sm ${this.builderTargetMode === 'pct' ? 'btn-primary' : ''}" id="builder-mode-pct">% FTP</button>
+              <button class="btn btn-sm ${this.builderTargetMode === 'watts' ? 'btn-primary' : ''}" id="builder-mode-watts">Watts</button>
+              ${this.builderWorkoutId ? `<button class="btn btn-sm" id="builder-cancel-edit">New Workout</button>` : ''}
+            </div>
           </div>
-          <div class="field">
-            <label for="custom-wk-json">Steps JSON (durationSec, targetFtpPct, optional cadenceTarget)</label>
-            <textarea id="custom-wk-json" class="textarea mono" rows="4">[
-  {"label": "Warmup", "durationSec": 240, "targetFtpPct": 0.58, "cadenceTarget": 85},
-  {"label": "Tempo Block", "durationSec": 720, "targetFtpPct": 0.84, "cadenceTarget": 90},
-  {"label": "Cool Down", "durationSec": 240, "targetFtpPct": 0.50}
-]</textarea>
+
+          <div id="builder-profile-preview" style="margin-bottom:12px;">
+            ${buildWorkoutProfileSvg(this.builderSteps, p.ftpW, p.powerZones)}
           </div>
-          <button class="btn btn-primary btn-sm" id="save-custom-wk-btn">Save Custom Workout</button>
+
+          <div class="grid-2" style="gap:10px;">
+            <div class="field" style="margin-bottom:8px;">
+              <label for="builder-wk-name">Workout Name</label>
+              <input id="builder-wk-name" class="input" placeholder="e.g. 30m Custom Tempo Ladder" value="${escapeHtml(this.builderName)}" />
+            </div>
+            <div class="field" style="margin-bottom:8px;">
+              <label for="builder-wk-cat">Category</label>
+              <select id="builder-wk-cat" class="select">
+                ${(['custom', 'pze', 'pz', 'pz-max', 'hiit', 'climb', 'low-impact', 'warmup-cooldown'] as WorkoutCategory[])
+                  .map(
+                    (c) =>
+                      `<option value="${c}" ${this.builderCategory === c ? 'selected' : ''}>${escapeHtml(WORKOUT_CATEGORY_LABELS[c])}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:8px;">
+            <label for="builder-wk-desc">Description</label>
+            <input id="builder-wk-desc" class="input" placeholder="Optional workout summary" value="${escapeHtml(this.builderDescription)}" />
+          </div>
+
+          <div class="builder-step-list">${builderRowsHtml}</div>
+
+          <div class="btn-row" style="justify-content:space-between;margin-top:10px;">
+            <div class="btn-row">
+              <button class="btn btn-sm" id="builder-add-step">+ Add Step</button>
+              <button class="btn btn-sm" id="builder-add-pair">+ Add Work/Rest Pair</button>
+              <button class="btn btn-sm" id="builder-toggle-json">${this.showRawJsonEditor ? 'Hide JSON' : 'JSON Import/Export'}</button>
+            </div>
+            <button class="btn btn-primary" id="save-builder-wk-btn">${this.builderWorkoutId ? 'Update Workout' : 'Save Workout'}</button>
+          </div>
+
+          ${
+            this.showRawJsonEditor
+              ? `
+              <div class="card-subtle" style="margin-top:14px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                  <strong>Optional Raw JSON (Steps)</strong>
+                  <button class="btn btn-sm" id="builder-export-json">Export .json</button>
+                </div>
+                <textarea id="custom-wk-json" class="textarea mono" rows="5">${escapeHtml(JSON.stringify(this.builderSteps, null, 2))}</textarea>
+                <div class="btn-row" style="margin-top:8px;">
+                  <button class="btn btn-sm" id="builder-load-json">Load JSON into Visual Builder</button>
+                </div>
+              </div>
+            `
+              : ''
+          }
         </div>
 
         <div class="card">
@@ -1167,7 +1820,7 @@ class HomeRoadsApp {
 
           ${
             resCells.length === 0
-              ? `<div class="callout callout-sky" style="margin-top:12px;">No resistance samples recorded yet. Complete a ride with the ESP32 bridge or simulator and your personal Peloton calibration table will appear here automatically.</div>`
+              ? `<div class="callout callout-sky" style="margin-top:12px;">No resistance samples recorded yet. Complete a ride with the ESP32 bridge, QZ WebSocket, or simulator and your personal Peloton calibration table will appear here automatically.</div>`
               : `
               <table class="data-table" style="margin-top:10px;">
                 <thead>
@@ -1213,6 +1866,12 @@ class HomeRoadsApp {
       p.units,
       1
     );
+    const localStrava = this.settings.stravaLocalOAuth;
+    const hasLocalStrava = Boolean(
+      localStrava?.clientId && localStrava?.clientSecret && localStrava?.refreshToken
+    );
+    const intervals = this.settings.intervalsIcu;
+    const hasIntervals = Boolean(intervals?.apiKey);
 
     const badgeCards = BADGE_DEFINITIONS.map((b) => {
       const unlocked = b.check(profileRides, p);
@@ -1231,8 +1890,8 @@ class HomeRoadsApp {
     return `
       <div class="page-header">
         <div>
-          <h1>Profiles, Kid Mode &amp; Sync Settings</h1>
-          <p>Profiles are local-only (no accounts, no cloud). Tune rider weight, bike mass, FTP, LTHR, Kid Mode, and export rules.</p>
+          <h1>Profiles, Kid Mode, Backup &amp; Sync Settings</h1>
+          <p>Profiles are local-only (no accounts, no cloud). Tune rider weight, bike mass, FTP, LTHR, Kid Mode, local data backup, and Strava / Intervals.icu sync.</p>
         </div>
         <button class="btn" id="add-profile-btn">+ Add Family Profile</button>
       </div>
@@ -1282,16 +1941,42 @@ class HomeRoadsApp {
             </select>
           </div>
 
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin:10px 0 14px;cursor:pointer;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin:10px 0 8px;cursor:pointer;">
             <input type="checkbox" id="prof-kid-mode" ${p.kidMode ? 'checked' : ''} />
             Kid Mode (hide zones &amp; cues, big friendly speed, fun destination bar, obvious STOP button)
           </label>
 
-          <button class="btn btn-primary" id="save-profile-btn">Save Profile</button>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin:0 0 14px 22px;cursor:pointer;${p.kidMode ? '' : 'opacity:0.55;'}">
+            <input type="checkbox" id="prof-parent-start" ${p.requireParentStart ? 'checked' : ''} />
+            Require parent confirmation before starting a ride (Parent Gate)
+          </label>
+
+          <div class="btn-row" style="justify-content:space-between;">
+            <button class="btn btn-primary" id="save-profile-btn">Save Profile</button>
+            <button class="btn btn-danger btn-sm" id="delete-profile-btn" ${this.profiles.length <= 1 ? 'disabled title="Keep at least one profile"' : ''}>Delete Profile</button>
+          </div>
+
+          <div class="card-subtle" style="margin-top:16px;">
+            <h3>Full JSON Backup &amp; Restore (IndexedDB)</h3>
+            <p class="muted" style="margin:4px 0 10px;font-size:12px;">
+              Export all ${this.profiles.length} profiles, ${this.routes.length} routes, ${this.rides.length} rides, ${this.workouts.length} workouts, and ${this.resistanceMap.totalSamples} resistance samples so clearing browser storage never wipes your history.
+            </p>
+            <div class="btn-row" style="margin-bottom:8px;">
+              <button class="btn btn-sm btn-primary" id="export-backup-btn">Export Full Backup (.json)</button>
+              <select id="backup-restore-mode" class="select" style="width:auto;padding:5px 9px;font-size:12px;">
+                <option value="merge">Restore Mode: Merge</option>
+                <option value="replace">Restore Mode: Replace All</option>
+              </select>
+              <label class="btn btn-sm" style="cursor:pointer;">
+                Import Backup (.json)
+                <input type="file" id="import-backup-input" accept=".json" style="display:none;" />
+              </label>
+            </div>
+          </div>
         </div>
 
         <div class="card">
-          <h2>Garmin, Strava &amp; Apple Health Sync</h2>
+          <h2>Garmin, Strava &amp; Intervals.icu Sync</h2>
           <div class="callout callout-sage" style="margin-top:8px;">
             <strong>Garmin Watch = System of Record:</strong> Record with your Forerunner 955 in Bike Indoor mode for Garmin Connect. Home Roads keeps its own 1 Hz binary <code>.fit</code> file with the virtual GPS route — import manually to Garmin Connect anytime.
           </div>
@@ -1303,14 +1988,64 @@ class HomeRoadsApp {
 
           ${this.renderStravaSyncHtml()}
 
-          <button class="btn btn-sm btn-primary" id="save-sync-settings-btn">Save Sync Settings</button>
-
-          <div class="card-subtle" style="margin-top:14px;">
-            <h3>iPad Shell &amp; Apple Health (Phase 5 Ready)</h3>
-            <p class="muted" style="margin:4px 0 0;">
-              Web browsers cannot write directly to Apple HealthKit or use Web Bluetooth on iOS Safari. This single Vite/TypeScript codebase is structured to wrap cleanly in a Capacitor iPad shell with native CoreBluetooth + HealthKit (<code>cyclingPower</code> on iOS 17+).
+          <div class="card-subtle" style="margin:12px 0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+              <h3 style="margin:0;">Strava Local Auto-Refresh (6h Token Exchange)</h3>
+              <span class="badge ${hasLocalStrava ? 'badge-sage' : ''}">${hasLocalStrava ? 'Configured' : 'Optional'}</span>
+            </div>
+            <p class="muted" style="margin:0 0 8px;font-size:12px;">
+              Store your Strava API Client ID, Client Secret, and Refresh Token locally in IndexedDB to auto-refresh expired 6-hour access tokens directly from the browser (works even on static hosts).
             </p>
+            <div class="grid-2" style="gap:8px;">
+              <div class="field" style="margin-bottom:6px;">
+                <label for="strava-local-client-id">Client ID</label>
+                <input id="strava-local-client-id" class="input mono" placeholder="e.g. 123456" value="${escapeHtml(localStrava?.clientId || '')}" autocomplete="off" />
+              </div>
+              <div class="field" style="margin-bottom:6px;">
+                <label for="strava-local-client-secret">Client Secret</label>
+                <input id="strava-local-client-secret" type="password" class="input mono" placeholder="${localStrava?.clientSecret ? 'Saved — leave blank to keep' : 'Paste Client Secret'}" value="" autocomplete="off" />
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:6px;">
+              <label for="strava-local-refresh-token">Refresh Token</label>
+              <input id="strava-local-refresh-token" type="password" class="input mono" placeholder="${localStrava?.refreshToken ? 'Saved — leave blank to keep' : 'Paste Refresh Token (activity:write)'}" value="" autocomplete="off" />
+            </div>
+            ${
+              hasLocalStrava
+                ? `<div class="btn-row" style="justify-content:space-between;margin-top:6px;">
+                    <span class="muted" style="font-size:11px;">${localStrava?.expiresAt ? `Cached access token expires ${new Date(localStrava.expiresAt * 1000).toLocaleTimeString()}` : 'Will refresh automatically on next upload.'}</span>
+                    <button class="btn btn-sm" id="clear-strava-local-oauth-btn">Clear Local OAuth</button>
+                  </div>`
+                : ''
+            }
           </div>
+
+          <div class="card-subtle" style="margin:12px 0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+              <h3 style="margin:0;">Intervals.icu Direct .FIT Upload</h3>
+              <span class="badge ${hasIntervals ? 'badge-sage' : ''}">${hasIntervals ? 'Configured' : 'Optional'}</span>
+            </div>
+            <p class="muted" style="margin:0 0 8px;font-size:12px;">
+              Upload rides directly to Intervals.icu using your Developer API Key (Settings → Developer Settings) and Athlete ID (e.g. <code>i12345</code> or <code>0</code> for yourself).
+            </p>
+            <div class="grid-2" style="gap:8px;">
+              <div class="field" style="margin-bottom:6px;">
+                <label for="intervals-athlete-id">Athlete ID</label>
+                <input id="intervals-athlete-id" class="input mono" placeholder="0 or i12345" value="${escapeHtml(intervals?.athleteId || '0')}" autocomplete="off" />
+              </div>
+              <div class="field" style="margin-bottom:6px;">
+                <label for="intervals-api-key">API Key</label>
+                <input id="intervals-api-key" type="password" class="input mono" placeholder="${intervals?.apiKey ? 'Saved — leave blank to keep' : 'Paste Intervals.icu API key'}" value="" autocomplete="off" />
+              </div>
+            </div>
+            ${
+              hasIntervals
+                ? `<div class="btn-row" style="margin-top:4px;"><button class="btn btn-sm" id="clear-intervals-btn">Clear Intervals.icu Key</button></div>`
+                : ''
+            }
+          </div>
+
+          <button class="btn btn-sm btn-primary" id="save-sync-settings-btn">Save Sync Settings</button>
         </div>
       </div>
 
@@ -1387,6 +2122,58 @@ class HomeRoadsApp {
         });
       });
 
+      shell.querySelector('#route-search-input')?.addEventListener('input', (e) => {
+        const input = e.target as HTMLInputElement;
+        const pos = input.selectionStart ?? input.value.length;
+        this.routeSearchQuery = input.value;
+        this.render();
+        const next = this.root.querySelector('#route-search-input') as HTMLInputElement | null;
+        if (next) {
+          next.focus();
+          next.setSelectionRange(pos, pos);
+        }
+      });
+
+      shell.querySelectorAll('[data-route-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.routeFilter = (btn as HTMLElement).dataset.routeFilter as RouteFilterKind;
+          this.render();
+        });
+      });
+
+      shell.querySelectorAll('[data-toggle-fav-route]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void this.toggleFavoriteRoute((btn as HTMLElement).dataset.toggleFavRoute!);
+        });
+      });
+
+      shell.querySelectorAll('[data-delete-route]').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const id = (btn as HTMLElement).dataset.deleteRoute!;
+          const route = this.routes.find((r) => r.id === id);
+          if (!route) return;
+          const ok = window.confirm(
+            `Delete custom route "${route.name}"? Its cached 3D world will also be removed from this device.`
+          );
+          if (!ok) return;
+          try {
+            await localStore.deleteRoute(id);
+            await localStore.deleteBake(id).catch(() => {});
+            this.routes = this.routes.filter((r) => r.id !== id);
+            this.bakes.delete(id);
+            if (this.selectedRouteId === id && this.routes[0]) {
+              this.selectedRouteId = this.routes[0].id;
+            }
+            this.toast(`Deleted route "${route.name}".`);
+            this.render();
+          } catch (err) {
+            this.toast(`Could not delete route: ${(err as Error).message}`);
+          }
+        });
+      });
+
       // Import GPX / FIT & Interactive Map Drawer
       if (this.showImportDrawer) {
         const dz = shell.querySelector('#route-dropzone') as HTMLElement | null;
@@ -1432,29 +2219,97 @@ class HomeRoadsApp {
 
         const canvas = shell.querySelector('#map-drawer-canvas') as HTMLCanvasElement | null;
         if (canvas) {
-          this.mapDrawer = new MapRouteDrawer(canvas, MAP_REGIONS[0], (count, distM) => {
+          this.mapDrawer = new MapRouteDrawer(canvas, MAP_REGIONS[0], (stats) => {
             const st = shell.querySelector('#drawer-stats');
-            if (st) st.textContent = `${count} pts · ${formatDistance(distM, this.activeProfile.units, 2)} ${distUnit(this.activeProfile.units)}`;
+            if (st) {
+              const snapTag = stats.snapping
+                ? ' · snapping…'
+                : stats.lastSnapFallback
+                ? ' · straight line (offline)'
+                : '';
+              st.textContent = `${stats.anchorCount} pts · ${formatDistance(stats.distM, this.activeProfile.units, 2)} ${distUnit(this.activeProfile.units)} · z${stats.zoom}${snapTag}`;
+            }
           });
 
           shell.querySelector('#drawer-region-select')?.addEventListener('change', (e) => {
             const idx = Number((e.target as HTMLSelectElement).value);
             this.mapDrawer?.setRegion(MAP_REGIONS[idx] || MAP_REGIONS[0]);
           });
+          shell.querySelector('#drawer-zoom-in')?.addEventListener('click', () => this.mapDrawer?.zoomIn());
+          shell.querySelector('#drawer-zoom-out')?.addEventListener('click', () => this.mapDrawer?.zoomOut());
+          shell.querySelector('#drawer-pan-n')?.addEventListener('click', () => this.mapDrawer?.panByPixels(0, -90));
+          shell.querySelector('#drawer-pan-s')?.addEventListener('click', () => this.mapDrawer?.panByPixels(0, 90));
+          shell.querySelector('#drawer-pan-w')?.addEventListener('click', () => this.mapDrawer?.panByPixels(-90, 0));
+          shell.querySelector('#drawer-pan-e')?.addEventListener('click', () => this.mapDrawer?.panByPixels(90, 0));
+          shell.querySelector('#drawer-osrm-toggle')?.addEventListener('change', (e) => {
+            this.mapDrawer?.setSnapToRoads((e.target as HTMLInputElement).checked);
+          });
           shell.querySelector('#drawer-undo-btn')?.addEventListener('click', () => this.mapDrawer?.undo());
           shell.querySelector('#drawer-clear-btn')?.addEventListener('click', () => this.mapDrawer?.clear());
+
+          const runLocationSearch = async () => {
+            const input = shell.querySelector('#drawer-search-input') as HTMLInputElement | null;
+            const q = input?.value.trim() || '';
+            if (!q) return;
+            this.mapSearchQuery = q;
+            this.mapSearchBusy = true;
+            this.render();
+            try {
+              this.mapSearchResults = await searchNominatimLocation(q);
+              if (this.mapSearchResults.length === 0) {
+                this.toast(`No locations found for "${q}".`);
+              }
+            } catch (err) {
+              this.toast(`Location search unavailable offline: ${(err as Error).message}`);
+            } finally {
+              this.mapSearchBusy = false;
+              this.render();
+            }
+          };
+          shell.querySelector('#drawer-search-btn')?.addEventListener('click', () => void runLocationSearch());
+          shell.querySelector('#drawer-search-input')?.addEventListener('keydown', (e) => {
+            if ((e as KeyboardEvent).key === 'Enter') {
+              e.preventDefault();
+              void runLocationSearch();
+            }
+          });
+          shell.querySelectorAll('[data-map-search-idx]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const idx = Number((btn as HTMLElement).dataset.mapSearchIdx);
+              const hit = this.mapSearchResults[idx];
+              if (!hit) return;
+              this.mapDrawer?.setCenter(hit.lat, hit.lon, 14, hit.displayName.split(',').slice(0, 2).join(', '));
+              this.mapSearchResults = [];
+              const resultsEl = shell.querySelector('#drawer-search-results');
+              if (resultsEl) resultsEl.remove();
+            });
+          });
+
           shell.querySelector('#drawer-save-btn')?.addEventListener('click', async () => {
+            const saveBtn = shell.querySelector('#drawer-save-btn') as HTMLButtonElement | null;
             try {
               const nameInput = shell.querySelector('#drawer-route-name') as HTMLInputElement;
-              const route = this.mapDrawer!.buildRoute(nameInput.value);
+              if (saveBtn) {
+                saveBtn.disabled = true;
+                saveBtn.textContent = 'Sampling AWS Elevation…';
+              }
+              const { route, elevationSampled } = await this.mapDrawer!.buildRouteAsync(nameInput.value);
               await localStore.saveRoute(route);
               this.routes.unshift(route);
               this.selectedRouteId = route.id;
               this.showImportDrawer = false;
-              this.toast(`Saved drawn route "${route.name}"!`);
+              this.toast(
+                elevationSampled
+                  ? `Saved "${route.name}" with real AWS Terrarium elevation (+${formatElevation(route.ascentM, this.activeProfile.units)})!`
+                  : `Saved "${route.name}" (offline flat elevation fallback).`
+              );
               this.render();
               this.bakeInBackground(route, 'curated-offline');
             } catch (err) {
+              if (saveBtn) {
+                saveBtn.disabled = false;
+                saveBtn.textContent = 'Save Drawn Route (Real Elevation)';
+              }
               this.toast((err as Error).message);
             }
           });
@@ -1494,6 +2349,28 @@ class HomeRoadsApp {
         this.render();
       });
 
+      shell.querySelector('#qz-ws-toggle-btn')?.addEventListener('click', async () => {
+        const qzState = this.ble.qzState;
+        const active = qzState === 'connected' || qzState === 'connecting' || qzState === 'reconnecting';
+        if (active) {
+          this.ble.disconnectQzWebSocket();
+          this.toast('Disconnected QZ WebSocket telemetry.');
+          this.render();
+          return;
+        }
+        const urlEl = shell.querySelector('#qz-ws-url-input') as HTMLInputElement | null;
+        const rawUrl = urlEl?.value.trim() || '';
+        try {
+          const normalized = this.ble.connectQzWebSocket(rawUrl);
+          this.settings.qzWebSocketUrl = normalized;
+          await localStore.saveSettings(this.settings);
+          this.toast(`Connecting to QZ WebSocket: ${normalized}`);
+          this.render();
+        } catch (err) {
+          this.toast((err as Error).message);
+        }
+      });
+
       shell.querySelector('#pre-sim-res-slider')?.addEventListener('input', (e) => {
         const v = Number((e.target as HTMLInputElement).value);
         this.ble.setSimTarget(v, this.ble.simCadenceRpm);
@@ -1510,10 +2387,56 @@ class HomeRoadsApp {
 
       shell.querySelector('#pre-route-select')?.addEventListener('change', (e) => {
         this.selectedRouteId = (e.target as HTMLSelectElement).value;
+        this.loopRouteOverride = null;
+        this.render();
       });
 
       shell.querySelector('#pre-workout-select')?.addEventListener('change', (e) => {
         this.selectedWorkoutId = (e.target as HTMLSelectElement).value;
+        this.loopRouteOverride = null;
+        this.render();
+      });
+
+      shell.querySelector('#pre-free-duration-select')?.addEventListener('change', (e) => {
+        this.freeRideTargetMin = Number((e.target as HTMLSelectElement).value) || 0;
+      });
+
+      shell.querySelector('#pre-loop-toggle')?.addEventListener('change', (e) => {
+        this.loopRouteOverride = (e.target as HTMLInputElement).checked;
+        this.render();
+      });
+
+      shell.querySelector('#pre-hudonly-toggle')?.addEventListener('change', (e) => {
+        this.settings.hudOnlyMode = (e.target as HTMLInputElement).checked;
+        void localStore.saveSettings(this.settings);
+        this.render();
+      });
+
+      shell.querySelector('#pre-audio-enabled')?.addEventListener('change', (e) => {
+        this.settings.audioCues = {
+          ...DEFAULT_AUDIO_SETTINGS,
+          ...(this.settings.audioCues || {}),
+          muted: !(e.target as HTMLInputElement).checked,
+        };
+        void localStore.saveSettings(this.settings);
+      });
+
+      shell.querySelector('#pre-audio-voice')?.addEventListener('change', (e) => {
+        this.settings.audioCues = {
+          ...DEFAULT_AUDIO_SETTINGS,
+          ...(this.settings.audioCues || {}),
+          voiceEnabled: (e.target as HTMLInputElement).checked,
+        };
+        void localStore.saveSettings(this.settings);
+      });
+
+      shell.querySelector('#pre-audio-nudge')?.addEventListener('change', (e) => {
+        this.settings.audioCues = {
+          ...DEFAULT_AUDIO_SETTINGS,
+          ...(this.settings.audioCues || {}),
+          outOfZoneNudge: (e.target as HTMLInputElement).checked,
+        };
+        void localStore.saveSettings(this.settings);
       });
 
       shell.querySelector('#pre-diff-slider')?.addEventListener('input', (e) => {
@@ -1541,7 +2464,12 @@ class HomeRoadsApp {
       shell.querySelector('#pre-ghost-source')?.addEventListener('change', (e) => {
         const src = (e.target as HTMLSelectElement).value as GhostConfig['source'];
         this.ghostConfig.source = src;
-        this.ghostConfig.label = src === 'dad-handicap' ? "Dad's Ghost" : 'Last Ride Ghost';
+        this.ghostConfig.label =
+          src === 'dad-handicap'
+            ? "Dad's Ghost"
+            : src === 'pr-ride'
+            ? 'PR Ghost'
+            : 'Last Ride Ghost';
       });
 
       shell.querySelector('#pre-ghost-hc')?.addEventListener('input', (e) => {
@@ -1560,24 +2488,131 @@ class HomeRoadsApp {
       shell.querySelector('#seed-sample-week-btn')?.addEventListener('click', async () => {
         await this.seedSampleWeek();
       });
-      shell.querySelectorAll('[data-export-fit]').forEach((btn) => {
+
+      // Monthly calendar navigation & day selection
+      shell.querySelector('#cal-prev-btn')?.addEventListener('click', () => {
+        this.calendarMonth--;
+        if (this.calendarMonth < 0) {
+          this.calendarMonth = 11;
+          this.calendarYear--;
+        }
+        this.selectedCalendarDate = null;
+        this.render();
+      });
+      shell.querySelector('#cal-next-btn')?.addEventListener('click', () => {
+        this.calendarMonth++;
+        if (this.calendarMonth > 11) {
+          this.calendarMonth = 0;
+          this.calendarYear++;
+        }
+        this.selectedCalendarDate = null;
+        this.render();
+      });
+      shell.querySelector('#cal-today-btn')?.addEventListener('click', () => {
+        const now = new Date();
+        this.calendarYear = now.getFullYear();
+        this.calendarMonth = now.getMonth();
+        this.selectedCalendarDate = null;
+        this.render();
+      });
+      shell.querySelectorAll('[data-cal-date]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          const dateKey = (btn as HTMLElement).dataset.calDate!;
+          this.selectedCalendarDate = this.selectedCalendarDate === dateKey ? null : dateKey;
+          this.render();
+        });
+      });
+
+      // Clickable ride rows, PR tiles, and calendar day rides -> Ride Detail Modal
+      shell.querySelectorAll('[data-open-ride]').forEach((el) => {
+        el.addEventListener('click', (e) => {
+          if (
+            (e.target as HTMLElement).closest(
+              '[data-export-fit], [data-export-gpx], [data-export-strava], [data-export-intervals]'
+            )
+          ) {
+            return;
+          }
+          const id = (el as HTMLElement).dataset.openRide;
+          void this.openRideDetail(id);
+        });
+      });
+
+      shell.querySelectorAll('[data-export-fit]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
           void this.withFullRide((btn as HTMLElement).dataset.exportFit, (ride) => this.exportRideFit(ride));
         });
       });
       shell.querySelectorAll('[data-export-gpx]').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
           void this.withFullRide((btn as HTMLElement).dataset.exportGpx, (ride) => this.exportRideGpx(ride));
         });
       });
       shell.querySelectorAll('[data-export-strava]').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
           void this.withFullRide((btn as HTMLElement).dataset.exportStrava, (ride) => this.uploadRideToStrava(ride));
+        });
+      });
+      shell.querySelectorAll('[data-export-intervals]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void this.withFullRide((btn as HTMLElement).dataset.exportIntervals, (ride) =>
+            this.uploadRideToIntervalsIcu(ride)
+          );
         });
       });
     }
 
     if (this.activeTab === 'workouts') {
+      shell.querySelector('#workout-search-input')?.addEventListener('input', (e) => {
+        const input = e.target as HTMLInputElement;
+        const pos = input.selectionStart ?? input.value.length;
+        this.workoutSearchQuery = input.value;
+        this.render();
+        const next = this.root.querySelector('#workout-search-input') as HTMLInputElement | null;
+        if (next) {
+          next.focus();
+          next.setSelectionRange(pos, pos);
+        }
+      });
+
+      shell.querySelectorAll('[data-wk-cat]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.workoutCategoryFilter = (btn as HTMLElement).dataset.wkCat || 'all';
+          this.render();
+        });
+      });
+
+      shell.querySelectorAll('[data-wk-dur]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.workoutDurationFilter = ((btn as HTMLElement).dataset.wkDur || 'all') as WorkoutDurationFilter;
+          this.render();
+        });
+      });
+
+      shell.querySelector('#workout-file-input')?.addEventListener('change', async (e) => {
+        const file = (e.target as HTMLInputElement).files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const imported = parseWorkoutFile(file.name, text, this.activeProfile.ftpW);
+          await localStore.saveWorkout(imported);
+          this.workouts.push(imported);
+          this.selectedWorkoutId = imported.id;
+          this.workoutCategoryFilter = 'all';
+          this.workoutDurationFilter = 'all';
+          this.toast(
+            `Imported "${imported.name}" (${imported.steps.length} steps, ${formatDuration(getWorkoutDurationSec(imported))}).`
+          );
+          this.render();
+        } catch (err) {
+          this.toast(`Workout import failed: ${(err as Error).message}`);
+        }
+      });
+
       shell.querySelectorAll('[data-pick-workout]').forEach((btn) => {
         btn.addEventListener('click', () => {
           this.selectedWorkoutId = (btn as HTMLElement).dataset.pickWorkout!;
@@ -1586,30 +2621,233 @@ class HomeRoadsApp {
         });
       });
 
-      shell.querySelector('#save-custom-wk-btn')?.addEventListener('click', async () => {
-        const nameEl = shell.querySelector('#custom-wk-name') as HTMLInputElement;
-        const jsonEl = shell.querySelector('#custom-wk-json') as HTMLTextAreaElement;
+      shell.querySelectorAll('[data-edit-workout]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = (btn as HTMLElement).dataset.editWorkout!;
+          const wk = this.workouts.find((w) => w.id === id);
+          if (!wk) return;
+          const isBuiltin = HomeRoadsApp.BUILTIN_WORKOUT_IDS.has(wk.id);
+          this.builderWorkoutId = isBuiltin ? null : wk.id;
+          this.builderName = isBuiltin ? `${wk.name} (Custom)` : wk.name;
+          this.builderDescription = wk.description;
+          this.builderCategory = isBuiltin ? 'custom' : wk.category;
+          this.builderSteps = wk.steps.map((s) => ({ ...s }));
+          this.render();
+          this.root.querySelector('#visual-builder-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      });
+
+      shell.querySelectorAll('[data-delete-workout]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = (btn as HTMLElement).dataset.deleteWorkout!;
+          const wk = this.workouts.find((w) => w.id === id);
+          if (!wk) return;
+          const ok = window.confirm(`Delete custom workout "${wk.name}"?`);
+          if (!ok) return;
+          try {
+            await localStore.deleteWorkout(id);
+            this.workouts = this.workouts.filter((w) => w.id !== id);
+            if (this.selectedWorkoutId === id) this.selectedWorkoutId = 'free-ride';
+            if (this.builderWorkoutId === id) this.builderWorkoutId = null;
+            this.toast(`Deleted workout "${wk.name}".`);
+            this.render();
+          } catch (err) {
+            this.toast(`Could not delete workout: ${(err as Error).message}`);
+          }
+        });
+      });
+
+      // Visual Step Builder events
+      const refreshBuilderPreview = () => {
+        const preview = shell.querySelector('#builder-profile-preview');
+        if (preview) {
+          preview.innerHTML = buildWorkoutProfileSvg(
+            this.builderSteps,
+            this.activeProfile.ftpW,
+            this.activeProfile.powerZones
+          );
+        }
+      };
+
+      shell.querySelector('#builder-wk-name')?.addEventListener('input', (e) => {
+        this.builderName = (e.target as HTMLInputElement).value;
+      });
+      shell.querySelector('#builder-wk-desc')?.addEventListener('input', (e) => {
+        this.builderDescription = (e.target as HTMLInputElement).value;
+      });
+      shell.querySelector('#builder-wk-cat')?.addEventListener('change', (e) => {
+        this.builderCategory = (e.target as HTMLSelectElement).value as WorkoutCategory;
+      });
+      shell.querySelector('#builder-mode-pct')?.addEventListener('click', () => {
+        this.builderTargetMode = 'pct';
+        this.render();
+      });
+      shell.querySelector('#builder-mode-watts')?.addEventListener('click', () => {
+        this.builderTargetMode = 'watts';
+        this.render();
+      });
+      shell.querySelector('#builder-cancel-edit')?.addEventListener('click', () => {
+        this.builderWorkoutId = null;
+        this.builderName = '';
+        this.builderDescription = '';
+        this.builderCategory = 'custom';
+        this.render();
+      });
+
+      shell.querySelectorAll('[data-step-field]').forEach((input) => {
+        input.addEventListener('change', (e) => {
+          const el = e.target as HTMLInputElement;
+          const idx = Number(el.dataset.stepIdx);
+          const field = el.dataset.stepField;
+          const step = this.builderSteps[idx];
+          if (!step) return;
+
+          if (field === 'label') {
+            step.label = el.value.trim() || `Step ${idx + 1}`;
+          } else if (field === 'min' || field === 'sec') {
+            const row = el.closest('[data-step-row]')!;
+            const mVal = Math.max(0, Number((row.querySelector('[data-step-field="min"]') as HTMLInputElement).value) || 0);
+            const sVal = Math.max(0, Math.min(59, Number((row.querySelector('[data-step-field="sec"]') as HTMLInputElement).value) || 0));
+            step.durationSec = Math.max(10, Math.round(mVal * 60 + sVal));
+          } else if (field === 'target') {
+            const num = Number(el.value);
+            if (Number.isFinite(num) && num > 0) {
+              if (this.builderTargetMode === 'watts') {
+                step.targetFtpPct = Math.max(0.25, Math.min(2.5, Number((num / Math.max(50, this.activeProfile.ftpW)).toFixed(3))));
+              } else {
+                step.targetFtpPct = Math.max(0.25, Math.min(2.5, Number((num / 100).toFixed(3))));
+              }
+            }
+          } else if (field === 'cadence') {
+            const raw = el.value.trim();
+            if (!raw) delete step.cadenceTarget;
+            else {
+              const cad = Math.round(Number(raw));
+              if (Number.isFinite(cad) && cad >= 40 && cad <= 160) step.cadenceTarget = cad;
+            }
+          }
+          refreshBuilderPreview();
+          this.render();
+        });
+      });
+
+      shell.querySelectorAll('[data-step-up]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number((btn as HTMLElement).dataset.stepUp);
+          if (idx <= 0) return;
+          const [item] = this.builderSteps.splice(idx, 1);
+          this.builderSteps.splice(idx - 1, 0, item);
+          this.render();
+        });
+      });
+      shell.querySelectorAll('[data-step-down]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number((btn as HTMLElement).dataset.stepDown);
+          if (idx >= this.builderSteps.length - 1) return;
+          const [item] = this.builderSteps.splice(idx, 1);
+          this.builderSteps.splice(idx + 1, 0, item);
+          this.render();
+        });
+      });
+      shell.querySelectorAll('[data-step-dup]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number((btn as HTMLElement).dataset.stepDup);
+          const src = this.builderSteps[idx];
+          if (!src) return;
+          this.builderSteps.splice(idx + 1, 0, { ...src });
+          this.render();
+        });
+      });
+      shell.querySelectorAll('[data-step-del]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number((btn as HTMLElement).dataset.stepDel);
+          if (this.builderSteps.length <= 1) return;
+          this.builderSteps.splice(idx, 1);
+          this.render();
+        });
+      });
+
+      shell.querySelector('#builder-add-step')?.addEventListener('click', () => {
+        this.builderSteps.push({
+          label: `Block ${this.builderSteps.length + 1}`,
+          durationSec: 180,
+          targetFtpPct: 0.8,
+          cadenceTarget: 88,
+        });
+        this.render();
+      });
+
+      shell.querySelector('#builder-add-pair')?.addEventListener('click', () => {
+        this.builderSteps.push(
+          { label: 'Hard Effort (Z5)', durationSec: 60, targetFtpPct: 1.15, cadenceTarget: 95 },
+          { label: 'Easy Recovery (Z1)', durationSec: 60, targetFtpPct: 0.48, cadenceTarget: 80 }
+        );
+        this.render();
+      });
+
+      shell.querySelector('#builder-toggle-json')?.addEventListener('click', () => {
+        this.showRawJsonEditor = !this.showRawJsonEditor;
+        this.render();
+      });
+
+      shell.querySelector('#builder-export-json')?.addEventListener('click', () => {
+        const payload = {
+          name: this.builderName.trim() || 'Custom Workout',
+          description: this.builderDescription.trim() || `Custom workout (${this.builderSteps.length} steps).`,
+          category: this.builderCategory,
+          steps: this.builderSteps,
+        };
+        const slug = payload.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
+        triggerTextDownload(JSON.stringify(payload, null, 2), `${slug || 'workout'}.json`, 'application/json');
+        this.toast('Exported workout JSON!');
+      });
+
+      shell.querySelector('#builder-load-json')?.addEventListener('click', () => {
+        const jsonEl = shell.querySelector('#custom-wk-json') as HTMLTextAreaElement | null;
+        if (!jsonEl) return;
         try {
-          const steps = parseCustomWorkoutSteps(jsonEl.value);
-          const wk: Workout = {
-            id: `custom-${Date.now()}`,
-            name: nameEl.value.trim() || 'Custom Workout',
-            description: `Custom structured workout (${steps.length} steps).`,
-            category: 'custom',
-            steps,
-          };
-          await localStore.saveWorkout(wk);
-          this.workouts.push(wk);
-          this.toast(`Saved workout "${wk.name}"`);
+          this.builderSteps = parseCustomWorkoutSteps(jsonEl.value);
+          this.toast(`Loaded ${this.builderSteps.length} steps into the visual builder.`);
           this.render();
         } catch (err) {
           this.toast(`Invalid workout JSON: ${(err as Error).message}`);
         }
       });
+
+      shell.querySelector('#save-builder-wk-btn')?.addEventListener('click', async () => {
+        if (this.builderSteps.length === 0) {
+          this.toast('Add at least one workout step first.');
+          return;
+        }
+        const name = this.builderName.trim() || 'Custom Workout';
+        const desc =
+          this.builderDescription.trim() ||
+          `Custom structured workout (${this.builderSteps.length} steps, ${formatDuration(this.builderSteps.reduce((s, x) => s + x.durationSec, 0))}).`;
+        const isUpdate = Boolean(this.builderWorkoutId);
+        const wk: Workout = {
+          id: this.builderWorkoutId || `custom-${Date.now()}`,
+          name,
+          description: desc,
+          category: this.builderCategory || 'custom',
+          steps: this.builderSteps.map((s) => ({ ...s })),
+        };
+        await localStore.saveWorkout(wk);
+        const existingIdx = this.workouts.findIndex((w) => w.id === wk.id);
+        if (existingIdx >= 0) this.workouts[existingIdx] = wk;
+        else this.workouts.push(wk);
+        this.selectedWorkoutId = wk.id;
+        this.builderWorkoutId = null;
+        this.builderName = '';
+        this.builderDescription = '';
+        this.toast(isUpdate ? `Updated workout "${wk.name}"` : `Saved workout "${wk.name}"`);
+        this.render();
+      });
     }
 
     if (this.activeTab === 'profiles') {
       shell.querySelector('#save-profile-btn')?.addEventListener('click', async () => {
+        const kidMode = (shell.querySelector('#prof-kid-mode') as HTMLInputElement).checked;
+        const requireParentStart = (shell.querySelector('#prof-parent-start') as HTMLInputElement)?.checked ?? false;
         const updated: Profile = {
           ...this.activeProfile,
           name: (shell.querySelector('#prof-name') as HTMLInputElement).value.trim() || this.activeProfile.name,
@@ -1619,12 +2857,97 @@ class HomeRoadsApp {
           ftpW: Math.max(40, Number((shell.querySelector('#prof-ftp') as HTMLInputElement).value) || 200),
           lthrBpm: Math.max(110, Number((shell.querySelector('#prof-lthr') as HTMLInputElement).value) || 190),
           cdaPreset: (shell.querySelector('#prof-cda') as HTMLSelectElement).value as CdAPreset,
-          kidMode: (shell.querySelector('#prof-kid-mode') as HTMLInputElement).checked,
+          kidMode,
+          requireParentStart,
         };
         await localStore.saveProfile(updated);
         this.profiles = await localStore.getProfiles();
         this.toast(`Saved profile "${updated.name}"`);
         this.render();
+      });
+
+      shell.querySelector('#delete-profile-btn')?.addEventListener('click', async () => {
+        if (this.profiles.length <= 1) {
+          this.toast('At least one profile must remain.');
+          return;
+        }
+        const target = this.activeProfile;
+        const ok = window.confirm(
+          `Delete profile "${target.name}"? Their historical rides stay in storage unless deleted individually, and the active profile will switch.`
+        );
+        if (!ok) return;
+        try {
+          await localStore.deleteProfile(target.id);
+          this.profiles = await localStore.getProfiles();
+          if (this.profiles[0]) {
+            this.settings.activeProfileId = this.profiles[0].id;
+            await localStore.saveSettings(this.settings);
+          }
+          this.toast(`Deleted profile "${target.name}".`);
+          this.render();
+        } catch (err) {
+          this.toast(`Could not delete profile: ${(err as Error).message}`);
+        }
+      });
+
+      shell.querySelector('#export-backup-btn')?.addEventListener('click', async () => {
+        try {
+          const backup = await localStore.exportBackup();
+          const day = new Date().toISOString().slice(0, 10);
+          triggerTextDownload(
+            JSON.stringify(backup, null, 2),
+            `home-roads-backup-${day}.json`,
+            'application/json'
+          );
+          this.toast(
+            `Exported backup (${backup.rides.length} rides, ${backup.routes.length} routes, ${backup.workouts.length} workouts).`
+          );
+        } catch (err) {
+          this.toast(`Backup export failed: ${(err as Error).message}`);
+        }
+      });
+
+      shell.querySelector('#import-backup-input')?.addEventListener('change', async (e) => {
+        const input = e.target as HTMLInputElement;
+        const file = input.files?.[0];
+        if (!file) return;
+        const modeSelect = shell.querySelector('#backup-restore-mode') as HTMLSelectElement | null;
+        const mode = (modeSelect?.value === 'replace' ? 'replace' : 'merge') as 'merge' | 'replace';
+        const confirmMsg =
+          mode === 'replace'
+            ? `Replace ALL local profiles, routes, rides, workouts, and settings with "${file.name}"?`
+            : `Merge data from "${file.name}" into your local Home Roads library?`;
+        if (!window.confirm(confirmMsg)) {
+          input.value = '';
+          return;
+        }
+        try {
+          const text = await file.text();
+          const summary = await localStore.importBackup(text, mode);
+          const [profiles, routes, rideList, workouts, settings, resSamples] = await Promise.all([
+            localStore.getProfiles(),
+            localStore.getRoutes(),
+            localStore.getRideSummaries(),
+            localStore.getWorkouts(),
+            localStore.getSettings(),
+            localStore.getResistanceSamples(),
+          ]);
+          this.profiles = profiles;
+          this.routes = routes;
+          this.rides = rideList.rides;
+          this.workouts = workouts;
+          this.settings = settings;
+          this.resistanceMap = new LearnedResistanceMap(resSamples);
+          if (!this.profiles.some((p) => p.id === this.settings.activeProfileId) && this.profiles[0]) {
+            this.settings.activeProfileId = this.profiles[0].id;
+          }
+          this.toast(
+            `Restored backup (${summary.rides} rides, ${summary.routes} routes, ${summary.workouts} workouts, ${summary.profiles} profiles).`
+          );
+          this.render();
+        } catch (err) {
+          this.toast(`Backup restore failed: ${(err as Error).message}`);
+        }
       });
 
       shell.querySelector('#add-profile-btn')?.addEventListener('click', async () => {
@@ -1657,6 +2980,43 @@ class HomeRoadsApp {
         const tokenInput = shell.querySelector('#setting-strava-token') as HTMLInputElement | null;
         const pasted = tokenInput?.value.trim() || '';
         if (pasted) this.settings.stravaAccessToken = pasted;
+
+        // Strava Local OAuth auto-refresh credentials
+        const cid = (shell.querySelector('#strava-local-client-id') as HTMLInputElement | null)?.value.trim() || '';
+        const csec = (shell.querySelector('#strava-local-client-secret') as HTMLInputElement | null)?.value.trim() || '';
+        const rtok = (shell.querySelector('#strava-local-refresh-token') as HTMLInputElement | null)?.value.trim() || '';
+        const prevLocal = this.settings.stravaLocalOAuth;
+        if (cid || csec || rtok || prevLocal) {
+          const nextClientId = cid || prevLocal?.clientId || '';
+          const nextSecret = csec || prevLocal?.clientSecret || '';
+          const nextRefresh = rtok || prevLocal?.refreshToken || '';
+          if (nextClientId || nextSecret || nextRefresh) {
+            const changed =
+              nextClientId !== prevLocal?.clientId ||
+              nextSecret !== prevLocal?.clientSecret ||
+              nextRefresh !== prevLocal?.refreshToken;
+            this.settings.stravaLocalOAuth = {
+              clientId: nextClientId,
+              clientSecret: nextSecret,
+              refreshToken: nextRefresh,
+              ...(changed ? {} : { accessToken: prevLocal?.accessToken, expiresAt: prevLocal?.expiresAt }),
+            };
+          }
+        }
+
+        // Intervals.icu credentials
+        const athleteId =
+          (shell.querySelector('#intervals-athlete-id') as HTMLInputElement | null)?.value.trim() || '0';
+        const apiKeyInput =
+          (shell.querySelector('#intervals-api-key') as HTMLInputElement | null)?.value.trim() || '';
+        const prevIntervals = this.settings.intervalsIcu;
+        if (apiKeyInput || prevIntervals?.apiKey) {
+          this.settings.intervalsIcu = {
+            athleteId,
+            apiKey: apiKeyInput || prevIntervals?.apiKey || '',
+          };
+        }
+
         await localStore.saveSettings(this.settings);
         this.toast('Saved local sync settings.');
         this.render();
@@ -1666,6 +3026,20 @@ class HomeRoadsApp {
         this.settings.stravaAccessToken = '';
         await localStore.saveSettings(this.settings);
         this.toast('Removed the saved personal Strava token from this device.');
+        this.render();
+      });
+
+      shell.querySelector('#clear-strava-local-oauth-btn')?.addEventListener('click', async () => {
+        delete this.settings.stravaLocalOAuth;
+        await localStore.saveSettings(this.settings);
+        this.toast('Cleared local Strava OAuth credentials.');
+        this.render();
+      });
+
+      shell.querySelector('#clear-intervals-btn')?.addEventListener('click', async () => {
+        delete this.settings.intervalsIcu;
+        await localStore.saveSettings(this.settings);
+        this.toast('Cleared Intervals.icu API credentials.');
         this.render();
       });
 
@@ -1703,8 +3077,22 @@ class HomeRoadsApp {
     }
     const hrBadge = document.querySelector('#sig-hr-badge');
     if (hrBadge) {
-      hrBadge.className = `badge ${t.hrConnected ? 'badge-sky' : ''}`;
-      hrBadge.textContent = `HR: ${t.hrConnected ? t.hrSource : 'Not paired'}`;
+      hrBadge.className = `badge ${t.hrConnected ? 'badge-sky' : t.hrReconnecting ? 'badge-accent' : ''}`;
+      hrBadge.textContent = `HR: ${t.hrConnected ? t.hrSource : t.hrReconnecting ? 'Reconnecting…' : 'Not paired'}`;
+    }
+    const qzBadge = document.querySelector('#qz-ws-status-badge');
+    if (qzBadge) {
+      const s = this.ble.qzState;
+      qzBadge.className = `badge ${
+        s === 'connected'
+          ? 'badge-sage'
+          : s === 'reconnecting' || s === 'connecting'
+          ? 'badge-accent'
+          : s === 'error'
+          ? 'badge-danger'
+          : ''
+      }`;
+      qzBadge.textContent = `QZ: ${s}`;
     }
 
     const setSignal = (valId: string, ageId: string, valText: string, lastAt: number | null) => {
@@ -1851,6 +3239,21 @@ class HomeRoadsApp {
         return;
       }
 
+      // Priority 2: Local Strava OAuth refresh-token exchange (auto-refreshes expired 6h tokens)
+      const localCreds = this.settings.stravaLocalOAuth;
+      if (localCreds?.clientId && localCreds?.clientSecret && localCreds?.refreshToken) {
+        const { result, updatedCreds } = await uploadFitToStravaWithAutoRefresh(bytes, localCreds, meta);
+        this.settings.stravaLocalOAuth = updatedCreds;
+        await localStore.saveSettings(this.settings);
+        if (result.ok && result.activityId != null) {
+          await localStore.markRideExported(ride.id, { strava: new Date().toISOString() });
+          this.toast(`Strava activity ${result.activityId} is ready (token auto-refreshed).`);
+        } else {
+          this.toast(result.message);
+        }
+        return;
+      }
+
       if (!this.settings.stravaAccessToken) {
         if (this.stravaCheck !== 'known') {
           this.toast('Could not check your Strava connection. Try again in a moment, or download .FIT and upload manually.');
@@ -1858,8 +3261,8 @@ class HomeRoadsApp {
         }
         this.toast(
           this.stravaOAuth.configured
-            ? 'Connect Strava in Profiles & Fun, or paste a personal access token (or download .FIT and upload manually).'
-            : 'Add a personal Strava access token in Profiles & Fun → Sync Settings first (or download .FIT and upload manually).'
+            ? 'Connect Strava in Profiles & Fun, configure Local Auto-Refresh, or paste a personal access token.'
+            : 'Configure Strava Local Auto-Refresh or paste a personal Strava access token in Profiles & Fun → Sync Settings.'
         );
         return;
       }
@@ -1875,6 +3278,33 @@ class HomeRoadsApp {
       }
     } catch (err) {
       this.toast(`Strava upload failed: ${(err as Error).message}`);
+    }
+  }
+
+  private async uploadRideToIntervalsIcu(ride: Ride): Promise<void> {
+    const creds = this.settings.intervalsIcu;
+    if (!creds?.apiKey) {
+      this.toast('Add your Intervals.icu API key & Athlete ID in Profiles & Fun → Sync Settings first.');
+      return;
+    }
+    try {
+      this.toast('Uploading .FIT to Intervals.icu…');
+      const bytes = encodeRideToFit(ride);
+      const slug = ride.routeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
+      const day = ride.startTime.slice(0, 10);
+      const res = await uploadFitToIntervalsIcu(bytes, creds, {
+        name: `Home Roads — ${ride.routeName}`,
+        description: 'Recorded with Home Roads (© OpenStreetMap contributors)',
+        filename: `home-roads-${slug}-${day}.fit`,
+      });
+      if (res.ok) {
+        await localStore.markRideExported(ride.id, { intervalsIcu: new Date().toISOString() });
+        this.toast(res.message);
+      } else {
+        this.toast(res.message);
+      }
+    } catch (err) {
+      this.toast(`Intervals.icu upload failed: ${(err as Error).message}`);
     }
   }
 
@@ -2013,6 +3443,30 @@ class HomeRoadsApp {
     this.render();
   }
 
+  private async openRideDetail(id: string | undefined): Promise<void> {
+    await this.withFullRide(id, (ride) => {
+      this.detailRide = ride;
+      this.renderModal();
+    });
+  }
+
+  private async deleteRideById(ride: Ride): Promise<void> {
+    const ok = window.confirm(
+      `Delete "${ride.routeName}" from ${new Date(ride.startTime).toLocaleDateString()}? This permanently removes the recorded telemetry from this device.`
+    );
+    if (!ok) return;
+    try {
+      await localStore.deleteRide(ride.id);
+      this.rides = this.rides.filter((r) => r.id !== ride.id);
+      this.detailRide = null;
+      void this.persistProfilePrs(ride.profileId);
+      this.toast(`Deleted ride "${ride.routeName}".`);
+      this.render();
+    } catch (err) {
+      this.toast(`Could not delete ride: ${(err as Error).message}`);
+    }
+  }
+
   /* ========================= MODALS & TOAST ========================= */
   private renderModal(): void {
     const modalRoot = this.root.querySelector('#modal-root') as HTMLElement;
@@ -2022,8 +3476,9 @@ class HomeRoadsApp {
 
     // Ride Finished Summary Modal
     if (this.lastRideFinish) {
-      const { ride, suggestedFtpW, completedRoute } = this.lastRideFinish;
+      const { ride, suggestedFtpW, completedRoute, newPrs } = this.lastRideFinish;
       const p = this.profiles.find((x) => x.id === ride.profileId) || this.activeProfile;
+      const analytics = computeRideAnalytics(ride, p.ftpW);
       html += `
         <div class="modal-backdrop">
           <div class="modal-card">
@@ -2035,7 +3490,25 @@ class HomeRoadsApp {
               <button class="btn btn-sm" id="close-summary-btn">Close</button>
             </div>
 
-            <div class="grid-4" style="margin-bottom:16px;">
+            ${
+              newPrs.length > 0
+                ? `
+                <div class="pr-banner">
+                  <div style="font-weight:800;font-size:14px;margin-bottom:6px;">🏆 New Personal Record${newPrs.length > 1 ? 's' : ''}!</div>
+                  <div style="display:flex;flex-direction:column;gap:4px;">
+                    ${newPrs
+                      .map(
+                        (pr) =>
+                          `<div style="font-size:13px;"><strong>${escapeHtml(pr.title)}</strong> — <span class="muted">${escapeHtml(pr.detail)}</span></div>`
+                      )
+                      .join('')}
+                  </div>
+                </div>
+              `
+                : ''
+            }
+
+            <div class="grid-4" style="margin-bottom:14px;">
               <div class="card-subtle">
                 <div class="muted">Time</div>
                 <div class="mono" style="font-size:20px;font-weight:700;">${formatDuration(ride.durationSec)}</div>
@@ -2045,14 +3518,39 @@ class HomeRoadsApp {
                 <div class="mono" style="font-size:20px;font-weight:700;">${formatDistance(ride.distanceM, p.units, 2)} ${distUnit(p.units)}</div>
               </div>
               <div class="card-subtle">
-                <div class="muted">${p.kidMode ? 'Avg Speed' : 'Avg Power'}</div>
-                <div class="mono" style="font-size:20px;font-weight:700;color:var(--accent);">${p.kidMode ? `${formatSpeed(ride.avgSpeedMps, p.units)} ${speedUnit(p.units)}` : `${ride.avgPowerW} W`}</div>
+                <div class="muted">${p.kidMode ? 'Avg Speed' : 'Total Output'}</div>
+                <div class="mono" style="font-size:20px;font-weight:700;color:var(--sky);">${p.kidMode ? `${formatSpeed(ride.avgSpeedMps, p.units)} ${speedUnit(p.units)}` : `${Math.round(analytics.totalOutputKj)} kJ`}</div>
               </div>
               <div class="card-subtle">
-                <div class="muted">${p.kidMode ? 'Ascent' : 'Avg HR'}</div>
-                <div class="mono" style="font-size:20px;font-weight:700;">${p.kidMode ? `+${formatElevation(ride.ascentM, p.units)}` : ride.avgHrBpm != null ? `${ride.avgHrBpm} bpm` : '—'}</div>
+                <div class="muted">${p.kidMode ? 'Ascent' : 'Avg / NP'}</div>
+                <div class="mono" style="font-size:20px;font-weight:700;color:var(--accent);">${p.kidMode ? `+${formatElevation(ride.ascentM, p.units)}` : `${ride.avgPowerW} / ${analytics.normalizedPowerW} W`}</div>
               </div>
             </div>
+
+            ${
+              !p.kidMode
+                ? `
+                <div class="grid-4" style="margin-bottom:16px;">
+                  <div class="card-subtle">
+                    <div class="muted">Est. Calories</div>
+                    <div class="mono" style="font-size:16px;font-weight:700;">${analytics.caloriesKcal} kcal</div>
+                  </div>
+                  <div class="card-subtle">
+                    <div class="muted">IF / TSS</div>
+                    <div class="mono" style="font-size:16px;font-weight:700;">${analytics.intensityFactor.toFixed(2)} · ${analytics.tss}</div>
+                  </div>
+                  <div class="card-subtle">
+                    <div class="muted">Avg Cadence</div>
+                    <div class="mono" style="font-size:16px;font-weight:700;">${ride.avgCadenceRpm} rpm</div>
+                  </div>
+                  <div class="card-subtle">
+                    <div class="muted">Avg HR</div>
+                    <div class="mono" style="font-size:16px;font-weight:700;">${ride.avgHrBpm != null ? `${ride.avgHrBpm} bpm` : '—'}</div>
+                  </div>
+                </div>
+              `
+                : ''
+            }
 
             ${
               suggestedFtpW
@@ -2073,7 +3571,147 @@ class HomeRoadsApp {
               <button class="btn btn-primary" id="summary-fit-btn">Download .FIT (Garmin / Strava)</button>
               <button class="btn" id="summary-gpx-btn">Download .GPX</button>
               <button class="btn" id="summary-strava-btn">Upload to Strava</button>
-              <button class="btn btn-sage" id="summary-weekly-btn">View Weekly Check-In</button>
+              <button class="btn" id="summary-intervals-btn">Upload to Intervals.icu</button>
+              <button class="btn" id="summary-detail-btn">Telemetry Graphs</button>
+              <button class="btn btn-sage" id="summary-weekly-btn">Weekly Check-In</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Post-Ride Detail & Telemetry Graphs Modal
+    if (this.detailRide) {
+      const ride = this.detailRide;
+      const p = this.profiles.find((x) => x.id === ride.profileId) || this.activeProfile;
+      const analytics = computeRideAnalytics(ride, p.ftpW);
+      const prs = computeProfilePrs(this.rides, this.routes, ride.profileId);
+      const prBadges = getPrBadgesForRide(ride.id, prs);
+      const powerZones = p.powerZones && p.powerZones.length > 0 ? p.powerZones : DEFAULT_POWER_ZONES;
+      const totalPwSec = Object.values(ride.powerZoneSeconds || {}).reduce((a, b) => a + b, 0) || 1;
+      const ridePzBars = powerZones
+        .map((z) => {
+          const sec = ride.powerZoneSeconds?.[z.zone] || 0;
+          const pct = Math.round((sec / totalPwSec) * 100);
+          return `
+            <div class="zone-row">
+              <div><strong>Z${z.zone}</strong> ${z.name}</div>
+              <div class="zone-bar-bg"><div class="zone-bar-fill" style="width:${pct}%;background:${z.color};"></div></div>
+              <div class="mono" style="text-align:right;">${formatDuration(sec)} (${pct}%)</div>
+            </div>
+          `;
+        })
+        .join('');
+
+      html += `
+        <div class="modal-backdrop" id="detail-backdrop">
+          <div class="modal-card modal-wide">
+            <div class="modal-header">
+              <div>
+                <div class="route-region">${new Date(ride.startTime).toLocaleString()} · ${ride.samples.length} telemetry samples</div>
+                <h2 style="margin:2px 0 0;">${escapeHtml(ride.routeName)} ${ride.workoutName ? `<span class="badge">${escapeHtml(ride.workoutName)}</span>` : ''}</h2>
+                ${
+                  prBadges.length > 0
+                    ? `<div class="btn-row" style="margin-top:6px;">${prBadges.map((b) => `<span class="badge badge-accent">🏆 ${escapeHtml(b)}</span>`).join('')}</div>`
+                    : ''
+                }
+              </div>
+              <button class="btn btn-sm" id="close-detail-btn">Close</button>
+            </div>
+
+            <div class="grid-4" style="margin-bottom:12px;">
+              <div class="card-subtle">
+                <div class="muted">Total Output</div>
+                <div class="mono" style="font-size:20px;font-weight:700;color:var(--sky);">${analytics.totalOutputKj.toFixed(1)} kJ</div>
+                <div class="muted" style="font-size:11px;">Est. ${analytics.caloriesKcal} kcal</div>
+              </div>
+              <div class="card-subtle">
+                <div class="muted">Normalized Power</div>
+                <div class="mono" style="font-size:20px;font-weight:700;color:var(--accent);">${analytics.normalizedPowerW} W</div>
+                <div class="muted" style="font-size:11px;">Avg ${ride.avgPowerW} W · Max ${ride.maxPowerW} W</div>
+              </div>
+              <div class="card-subtle">
+                <div class="muted">IF / TSS</div>
+                <div class="mono" style="font-size:20px;font-weight:700;">${analytics.intensityFactor.toFixed(2)} <span style="font-size:14px;color:var(--text-muted);">/</span> ${analytics.tss}</div>
+                <div class="muted" style="font-size:11px;">FTP ${p.ftpW} W</div>
+              </div>
+              <div class="card-subtle">
+                <div class="muted">Time &amp; Distance</div>
+                <div class="mono" style="font-size:18px;font-weight:700;">${formatDuration(ride.durationSec)}</div>
+                <div class="muted" style="font-size:11px;">${formatDistance(ride.distanceM, p.units, 2)} ${distUnit(p.units)} · +${formatElevation(ride.ascentM, p.units)}</div>
+              </div>
+            </div>
+
+            <div class="telemetry-card">
+              <div class="telemetry-card-head">
+                <strong>Power (W) · 7-Zone Shading</strong>
+                <span class="mono muted">Avg ${ride.avgPowerW} W · NP ${analytics.normalizedPowerW} W · Max ${ride.maxPowerW} W</span>
+              </div>
+              ${buildPowerTelemetrySvg(ride.samples, p.ftpW, analytics.normalizedPowerW, p.powerZones)}
+            </div>
+
+            <div class="grid-2" style="margin-bottom:14px;">
+              <div class="telemetry-card" style="margin-bottom:0;">
+                <div class="telemetry-card-head">
+                  <strong>Cadence (RPM)</strong>
+                  <span class="mono muted">Avg ${ride.avgCadenceRpm} rpm</span>
+                </div>
+                ${buildMetricTelemetrySvg(ride.samples, {
+                  label: 'Cadence',
+                  unit: 'rpm',
+                  color: '#38bdf8',
+                  getValue: (s) => s.cadence,
+                })}
+              </div>
+
+              <div class="telemetry-card" style="margin-bottom:0;">
+                <div class="telemetry-card-head">
+                  <strong>Resistance (%)</strong>
+                  <span class="mono muted">Peloton Bridge</span>
+                </div>
+                ${buildMetricTelemetrySvg(ride.samples, {
+                  label: 'Resistance',
+                  unit: '%',
+                  color: '#f59e0b',
+                  getValue: (s) => s.resistance,
+                })}
+              </div>
+
+              <div class="telemetry-card" style="margin-bottom:0;">
+                <div class="telemetry-card-head">
+                  <strong>Heart Rate (BPM)</strong>
+                  <span class="mono muted">${ride.avgHrBpm != null ? `Avg ${ride.avgHrBpm} bpm` : 'No HR'}</span>
+                </div>
+                ${buildMetricTelemetrySvg(ride.samples, {
+                  label: 'Heart Rate',
+                  unit: 'bpm',
+                  color: '#ef5350',
+                  getValue: (s) => s.hr,
+                })}
+              </div>
+
+              <div class="telemetry-card" style="margin-bottom:0;">
+                <div class="telemetry-card-head">
+                  <strong>Elevation (${p.units === 'metric' ? 'm' : 'ft'})</strong>
+                  <span class="mono muted">+${formatElevation(ride.ascentM, p.units)} climb</span>
+                </div>
+                ${buildElevationTelemetrySvg(ride.samples, p.units)}
+              </div>
+            </div>
+
+            <div class="card-subtle" style="margin-bottom:16px;">
+              <h3 style="margin:0 0 10px;">Power Zone Breakdown</h3>
+              ${ridePzBars}
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+              <div class="btn-row">
+                <button class="btn btn-primary" id="detail-fit-btn">Download .FIT</button>
+                <button class="btn" id="detail-gpx-btn">Download .GPX</button>
+                <button class="btn" id="detail-strava-btn">Upload to Strava</button>
+                <button class="btn" id="detail-intervals-btn">Upload to Intervals.icu</button>
+              </div>
+              <button class="btn btn-danger" id="detail-delete-btn">Delete Ride</button>
             </div>
           </div>
         </div>
@@ -2125,6 +3763,36 @@ class HomeRoadsApp {
       `;
     }
 
+    // Parent Start Gate Modal (Kid Mode requireParentStart)
+    if (this.parentGatePending) {
+      const gate = this.parentGatePending;
+      html += `
+        <div class="modal-backdrop">
+          <div class="modal-card" style="max-width:440px;">
+            <div class="modal-header">
+              <div>
+                <div class="route-region">Parent Start Confirmation</div>
+                <h2 style="margin:2px 0 0;">Ready to Ride, ${escapeHtml(gate.profile.name)}?</h2>
+              </div>
+              <button class="btn btn-sm" id="parent-gate-cancel-btn">Cancel</button>
+            </div>
+            <p class="muted">
+              A parent needs to confirm before starting a ride for <strong>${escapeHtml(gate.profile.name)}</strong>. Check that the bike &amp; pedals are safe, then answer:
+            </p>
+            <div class="field" style="margin:12px 0;">
+              <label for="parent-gate-answer">What is <strong class="mono">${gate.a} + ${gate.b}</strong>?</label>
+              <input id="parent-gate-answer" type="number" inputmode="numeric" class="input mono" placeholder="Enter sum" autofocus />
+            </div>
+            ${gate.error ? `<div class="callout callout-danger" style="margin-bottom:12px;">${escapeHtml(gate.error)}</div>` : ''}
+            <div class="btn-row" style="justify-content:flex-end;">
+              <button class="btn" id="parent-gate-cancel-btn-2">Cancel</button>
+              <button class="btn btn-primary" id="parent-gate-confirm-btn">Start Ride →</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     // Toast notification
     if (this.statusToast) {
       html += `
@@ -2145,6 +3813,12 @@ class HomeRoadsApp {
       modalRoot.querySelector('#summary-fit-btn')?.addEventListener('click', () => this.exportRideFit(ride));
       modalRoot.querySelector('#summary-gpx-btn')?.addEventListener('click', () => this.exportRideGpx(ride));
       modalRoot.querySelector('#summary-strava-btn')?.addEventListener('click', () => void this.uploadRideToStrava(ride));
+      modalRoot.querySelector('#summary-intervals-btn')?.addEventListener('click', () => void this.uploadRideToIntervalsIcu(ride));
+      modalRoot.querySelector('#summary-detail-btn')?.addEventListener('click', () => {
+        this.lastRideFinish = null;
+        this.detailRide = ride;
+        this.renderModal();
+      });
       modalRoot.querySelector('#summary-weekly-btn')?.addEventListener('click', () => {
         this.lastRideFinish = null;
         this.activeTab = 'weekly';
@@ -2159,6 +3833,55 @@ class HomeRoadsApp {
         this.toast(`Updated ${prof.name}'s FTP to ${suggestedFtpW} W!`);
         this.lastRideFinish = null;
         this.render();
+      });
+    }
+
+    if (this.detailRide) {
+      const ride = this.detailRide;
+      modalRoot.querySelector('#close-detail-btn')?.addEventListener('click', () => {
+        this.detailRide = null;
+        this.renderModal();
+      });
+      modalRoot.querySelector('#detail-backdrop')?.addEventListener('click', (e) => {
+        if (e.target === e.currentTarget) {
+          this.detailRide = null;
+          this.renderModal();
+        }
+      });
+      modalRoot.querySelector('#detail-fit-btn')?.addEventListener('click', () => this.exportRideFit(ride));
+      modalRoot.querySelector('#detail-gpx-btn')?.addEventListener('click', () => this.exportRideGpx(ride));
+      modalRoot.querySelector('#detail-strava-btn')?.addEventListener('click', () => void this.uploadRideToStrava(ride));
+      modalRoot.querySelector('#detail-intervals-btn')?.addEventListener('click', () => void this.uploadRideToIntervalsIcu(ride));
+      modalRoot.querySelector('#detail-delete-btn')?.addEventListener('click', () => void this.deleteRideById(ride));
+    }
+
+    if (this.parentGatePending) {
+      const gate = this.parentGatePending;
+      const closeGate = () => {
+        this.parentGatePending = null;
+        this.renderModal();
+      };
+      const submitGate = () => {
+        const input = modalRoot.querySelector('#parent-gate-answer') as HTMLInputElement | null;
+        const val = Number(input?.value.trim());
+        if (val === gate.a + gate.b) {
+          const pendingResume = gate.resume;
+          this.parentGatePending = null;
+          this.renderModal();
+          void this.launchRide(pendingResume, true);
+        } else {
+          gate.error = 'Incorrect answer — please ask a parent to unlock.';
+          this.renderModal();
+        }
+      };
+      modalRoot.querySelector('#parent-gate-cancel-btn')?.addEventListener('click', closeGate);
+      modalRoot.querySelector('#parent-gate-cancel-btn-2')?.addEventListener('click', closeGate);
+      modalRoot.querySelector('#parent-gate-confirm-btn')?.addEventListener('click', submitGate);
+      modalRoot.querySelector('#parent-gate-answer')?.addEventListener('keydown', (e) => {
+        if ((e as KeyboardEvent).key === 'Enter') {
+          e.preventDefault();
+          submitGate();
+        }
       });
     }
 
