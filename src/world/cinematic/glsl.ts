@@ -114,6 +114,9 @@ export function cinematize<T extends THREE.Material>(mat: T, u: CineUniforms, pa
         #ifdef USE_INSTANCING
           cineWP = instanceMatrix * cineWP;
         #endif
+        #ifdef USE_BATCHING
+          cineWP = batchingMatrix * cineWP;
+        #endif
         vCineWP = (modelMatrix * cineWP).xyz;
         #include <project_vertex>`
       );

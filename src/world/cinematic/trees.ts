@@ -185,6 +185,11 @@ export class CinematicForest {
   private atlasN: THREE.WebGLRenderTarget;
   private cells = new Map<string, TreeSpot[]>();
   private near: Array<{ branches: THREE.InstancedMesh; leaves: THREE.InstancedMesh } | null> = [];
+  /** The trees close enough for a 3D model, by kind. */
+  private close: Array<Array<{ s: TreeSpot; m: THREE.Matrix4; ball: THREE.Sphere; seen: boolean }>> = [];
+  /** A sphere around each kind of tree at its own size. */
+  private balls: THREE.Sphere[] = [];
+  private view = new THREE.Frustum();
   private lastX = Infinity;
   private lastZ = Infinity;
   private disposables: Array<{ dispose(): void }> = [];
@@ -390,7 +395,7 @@ export class CinematicForest {
     this.disposables.push(quad, mat, depth);
 
     const row = new Map(this.used.map((k, i) => [k, i]));
-    const chunk = 420;
+    const chunk = 1260;
     const chunks = new Map<string, TreeSpot[]>();
     let n = 0;
     for (const s of spots) {
@@ -499,13 +504,42 @@ export class CinematicForest {
         this.group.add(m);
       }
       this.near[row] = { branches: b, leaves: l };
+      const box = new THREE.Box3();
+      for (const g of [k.branches, k.leaves]) box.expandByObject(new THREE.Mesh(g));
+      this.balls[row] = box.getBoundingSphere(new THREE.Sphere());
       this.disposables.push(bark, leaf, b, l);
     });
   }
 
   /** Refreshes which trees are drawn as full 3D models. */
-  update(focus: THREE.Vector3): void {
-    if (Math.hypot(focus.x - this.lastX, focus.z - this.lastZ) < 7) return;
+  update(camera: THREE.Camera): void {
+    const moved = this.findClose(camera.position);
+    this.view.setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    this.near.forEach((n, row) => {
+      if (!n) return;
+      let changed = moved;
+      for (const t of this.close[row] ?? []) {
+        const seen = this.view.intersectsSphere(t.ball);
+        if (seen !== t.seen) changed = true;
+        t.seen = seen;
+      }
+      if (!changed) return;
+      let count = 0;
+      for (const t of this.close[row] ?? []) {
+        if (!t.seen) continue;
+        n.branches.setMatrixAt(count, t.m);
+        n.leaves.setMatrixAt(count, t.m);
+        n.leaves.instanceMatrix.array[count * 16 + 3] = t.s.tint;
+        count++;
+      }
+      n.branches.count = n.leaves.count = count;
+      n.branches.instanceMatrix.needsUpdate = n.leaves.instanceMatrix.needsUpdate = true;
+    });
+  }
+
+  /** Lists the trees around a place anew once it has moved far enough; false if it has not. */
+  private findClose(focus: THREE.Vector3): boolean {
+    if (Math.hypot(focus.x - this.lastX, focus.z - this.lastZ) < 7) return false;
     this.lastX = focus.x;
     this.lastZ = focus.z;
     const reach = this.u.uTreeSwap.value.y + 16;
@@ -519,32 +553,26 @@ export class CinematicForest {
       }
     }
     found.sort((a, b) => a.d - b.d);
-    const count = this.used.map(() => 0);
-    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), p = new THREE.Vector3(), sc = new THREE.Vector3();
+    this.close = this.used.map(() => []);
+    const q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), p = new THREE.Vector3(), sc = new THREE.Vector3();
     let full = Infinity;
     for (const { s, d } of found) {
       const row = this.used.indexOf(s.kind);
       const n = this.near[row];
       if (!n) continue;
-      if (count[row] >= this.nearCap) {
+      if (this.close[row].length >= this.nearCap) {
         full = Math.min(full, d);
         continue;
       }
-      m.compose(p.set(s.x, s.y - 0.15, s.z), q.setFromAxisAngle(up, s.rot), sc.setScalar(s.s));
-      n.branches.setMatrixAt(count[row], m);
-      m.elements[3] = s.tint;
-      n.leaves.setMatrixAt(count[row], m);
-      count[row]++;
+      const m = new THREE.Matrix4().compose(p.set(s.x, s.y - 0.15, s.z), q.setFromAxisAngle(up, s.rot), sc.setScalar(s.s));
+      const ball = this.balls[row].clone().applyMatrix4(m);
+      ball.radius += 2; // wind
+      this.close[row].push({ s, m, ball, seen: false });
     }
     // In thick forest the pool runs out early: pull the hand-over in so no tree goes missing.
     const far = Math.min(78, full - 9);
     this.u.uTreeSwap.value.set(Math.max(4, far - 4), Math.max(8, far));
-    this.near.forEach((n, i) => {
-      if (!n) return;
-      n.branches.count = n.leaves.count = count[i];
-      n.branches.instanceMatrix.needsUpdate = true;
-      n.leaves.instanceMatrix.needsUpdate = true;
-    });
+    return true;
   }
 
   dispose(): void {

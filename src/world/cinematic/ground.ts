@@ -222,6 +222,8 @@ export function createGroundMaterial(u: CineUniforms, look: GroundLook, tex: Rec
       : `vEdge = 0.0;
          #ifdef USE_INSTANCING
            vWN = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * objectNormal);
+         #elif defined(USE_BATCHING)
+           vWN = normalize(mat3(modelMatrix) * mat3(batchingMatrix) * objectNormal);
          #else
            vWN = normalize(mat3(modelMatrix) * objectNormal);
          #endif`,
@@ -358,8 +360,7 @@ export function createTerrainMeshes(tiles: TileData[], mat: THREE.Material): THR
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(t.position, 3));
     // 4 bytes per vertex keeps the attribute aligned; the shader reads xyz.
-    const nb = new THREE.InterleavedBuffer(t.normal, 4);
-    g.setAttribute('normal', new THREE.InterleavedBufferAttribute(nb, 3, 0, true));
+    g.setAttribute('normal', new THREE.BufferAttribute(t.normal, 4, true));
     g.setAttribute('aEdge', new THREE.BufferAttribute(t.edge, 1, true));
     g.setIndex(index);
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), t.radius);

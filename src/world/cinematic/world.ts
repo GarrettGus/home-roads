@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { CameraMode, Route, TimeOfDayPreset, WeatherPreset } from '../../types';
 import { CinematicAssets } from './assets';
+import { batchStatic } from './batch';
 import { clamp, lerp, seededRandom } from './field';
 import { cinematize, createCineUniforms } from './glsl';
 import { Meadow } from './grass';
@@ -222,6 +223,9 @@ export class CinematicWorld {
     this.addGantry(st.length - 4, 'FINISH', route.finishLandmark ?? route.name, palette);
     yield;
 
+    this.own(...(yield* batchStatic(scene, [this.sky.dome, ...this.balloons.map((b) => b.o), ...this.boats.map((b) => b.o), ...(this.beam ? [this.beam] : [])])));
+    yield;
+
     // Water
     this.water = new CinematicWater(u, look.water, field.waterY, waves);
     scene.add(this.water.mesh);
@@ -260,7 +264,7 @@ export class CinematicWorld {
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
       if (!m.material) return;
-      const key = `${(m.material as THREE.Material).uuid}:${(o as THREE.InstancedMesh).isInstancedMesh ?? false}`;
+      const key = `${(m.material as THREE.Material).uuid}:${(o as THREE.InstancedMesh).isInstancedMesh ?? false}:${(o as THREE.BatchedMesh).isBatchedMesh ?? false}`;
       if (!seen.has(key)) todo.push(m);
       seen.add(key);
     });
@@ -700,7 +704,7 @@ export class CinematicWorld {
     }
     const u = this.u, time = u.uTime.value;
     u.uFocus.value.copy(focus);
-    this.forest.update(this.camera.position);
+    this.forest.update(this.camera);
     this.meadow.update(focus);
 
     // Shadows cover the ground just ahead, snapped to whole texels so they don't crawl.
