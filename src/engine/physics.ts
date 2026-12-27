@@ -1,6 +1,7 @@
-import { CDA_PRESET_VALUES, Profile, Route, Workout, WorkoutStep } from '../types';
+import { CDA_PRESET_VALUES, PowerZoneBand, Profile, Route, Workout, WorkoutStep } from '../types';
 import type { LearnedResistanceLookup } from './resistanceMap';
 import { getPowerZone } from './zones';
+import { getEffectiveStepTargetWatts } from './workoutSteps';
 
 export const GRAVITY = 9.80665; // m/s^2
 export const AIR_DENSITY_SEA_LEVEL = 1.225; // kg/m^3
@@ -255,20 +256,22 @@ export function computeGradeCue(
 
 /**
  * Workout-mode cue card: replaces the ~16 mph terrain cue whenever a structured
- * workout step is active, passing the workout step's target watts into the
- * learned Peloton resistance table so shift advice matches the workout target.
+ * workout step is active, passing the workout step's (optionally biased) target
+ * watts into the learned Peloton resistance table so shift advice matches the target.
  */
 export function computeWorkoutCue(
   step: WorkoutStep,
   currentPowerW: number,
   ftpW: number,
   cadenceRpm: number,
-  lookup: LearnedResistanceLookup | null
+  lookup: LearnedResistanceLookup | null,
+  biasPct = 100,
+  customBands?: PowerZoneBand[]
 ): GradeCue & { targetW: number; targetZone: number; targetZoneName: string; targetZoneColor: string } {
-  const targetW = Math.max(10, Math.round(Math.max(50, ftpW) * step.targetFtpPct));
+  const targetW = getEffectiveStepTargetWatts(step, ftpW, biasPct);
   const targetMinW = Math.max(0, Math.round(targetW * 0.92));
   const targetMaxW = Math.max(targetMinW + 5, Math.round(targetW * 1.08));
-  const zone = getPowerZone(targetW, ftpW);
+  const zone = getPowerZone(targetW, ftpW, customBands);
 
   let action: GradeCue['action'] = 'hold';
   let headline = `${step.label} · Hold Z${zone.zone}`;

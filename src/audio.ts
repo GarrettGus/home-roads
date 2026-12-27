@@ -1,5 +1,6 @@
 import { AudioCueSettings, WorkoutStep } from './types';
 import { getPowerZone } from './engine/zones';
+import { getEffectiveStepTargetWatts } from './engine/workoutSteps';
 
 export const DEFAULT_AUDIO_SETTINGS: AudioCueSettings = {
   muted: false,
@@ -33,6 +34,8 @@ export interface AudioTickState {
   targetFinished: boolean;
   /** True for structured workouts, false for timed Free Rides. */
   isStructuredWorkout?: boolean;
+  /** Optional live workout intensity bias percentage (70..130, default 100). */
+  biasPct?: number;
 }
 
 type WebAudioContextCtor = new () => AudioContext;
@@ -49,8 +52,13 @@ function getAudioContextCtor(): WebAudioContextCtor | null {
 /**
  * Formats a concise, natural spoken announcement for a structured workout step.
  */
-export function formatStepAnnouncement(step: WorkoutStep, ftpW: number): string {
-  const targetW = Math.round(Math.max(50, ftpW) * step.targetFtpPct);
+export function formatStepAnnouncement(
+  step: WorkoutStep,
+  ftpW: number,
+  biasPct = 100,
+  classTransitionTitle?: string
+): string {
+  const targetW = getEffectiveStepTargetWatts(step, ftpW, biasPct);
   const zone = getPowerZone(targetW, ftpW);
   const mins = Math.floor(step.durationSec / 60);
   const secs = step.durationSec % 60;
@@ -63,7 +71,8 @@ export function formatStepAnnouncement(step: WorkoutStep, ftpW: number): string 
     durText = `${secs} seconds`;
   }
   const cadPart = step.cadenceTarget ? `, cadence ${step.cadenceTarget}` : '';
-  return `${step.label}. Target ${targetW} watts, Zone ${zone.zone}${cadPart}, for ${durText}.`;
+  const classPrefix = classTransitionTitle ? `Starting ${classTransitionTitle}. ` : '';
+  return `${classPrefix}${step.label}. Target ${targetW} watts, Zone ${zone.zone}${cadPart}, for ${durText}.`;
 }
 
 /**
@@ -236,6 +245,7 @@ export class OfflineAudioEngine implements AudioCueSink {
 export class AudioCueTracker {
   private lastStepIndex = -1;
   private lastStepTargetPct: number | null = null;
+  private lastClassTitle: string | null = null;
   private lastStepEnteredElapsed = 0;
   private lastCountdownKey: string | null = null;
   private completionAnnounced = false;
@@ -250,12 +260,26 @@ export class AudioCueTracker {
   public reset(): void {
     this.lastStepIndex = -1;
     this.lastStepTargetPct = null;
+    this.lastClassTitle = null;
     this.lastStepEnteredElapsed = 0;
     this.lastCountdownKey = null;
     this.completionAnnounced = false;
     this.hadStructuredStep = false;
     this.outOfZoneSinceSec = null;
     this.lastNudgeElapsedSec = -999;
+  }
+
+  /**
+   * Call when the rider manually skips or restarts a step so countdown cues and
+   * completion state stay cleanly aligned with the new step position.
+   */
+  public notifyStepJump(restartedSameStep = false): void {
+    this.lastCountdownKey = null;
+    this.outOfZoneSinceSec = null;
+    this.completionAnnounced = false;
+    if (restartedSameStep) {
+      this.lastStepIndex = -1;
+    }
   }
 
   public tick(
@@ -282,22 +306,32 @@ export class AudioCueTracker {
     // 2. Structured workout step transition & announcement
     if (state.step) {
       this.hadStructuredStep = true;
+      const biasPct = state.biasPct ?? 100;
+      const effTargetPct = state.step.targetFtpPct * (biasPct / 100);
       if (state.stepIndex !== this.lastStepIndex) {
         const isFirst = this.lastStepIndex === -1;
         let dir: TransitionDirection = 'steady';
         if (!isFirst && this.lastStepTargetPct != null) {
-          if (state.step.targetFtpPct > this.lastStepTargetPct + 0.03) dir = 'up';
-          else if (state.step.targetFtpPct < this.lastStepTargetPct - 0.03) dir = 'down';
+          if (effTargetPct > this.lastStepTargetPct + 0.03) dir = 'up';
+          else if (effTargetPct < this.lastStepTargetPct - 0.03) dir = 'down';
         }
+        const classTransitionTitle =
+          !isFirst &&
+          state.step.classTitle &&
+          state.step.classTitle !== this.lastClassTitle
+            ? state.step.classTitle
+            : undefined;
         this.lastStepIndex = state.stepIndex;
-        this.lastStepTargetPct = state.step.targetFtpPct;
+        this.lastStepTargetPct = effTargetPct;
+        this.lastClassTitle = state.step.classTitle ?? null;
         this.lastStepEnteredElapsed = state.elapsedSec;
+        this.lastCountdownKey = null;
         this.outOfZoneSinceSec = null;
 
         if (!settings.muted) {
           sink.playTransitionChime(dir);
           if (settings.voiceEnabled) {
-            sink.announce(formatStepAnnouncement(state.step, state.ftpW));
+            sink.announce(formatStepAnnouncement(state.step, state.ftpW, biasPct, classTransitionTitle));
           }
         }
       }
@@ -316,7 +350,7 @@ export class AudioCueTracker {
 
       // 4. Optional subtle out-of-zone nudge
       if (settings.outOfZoneNudge && !settings.muted) {
-        const targetW = Math.round(Math.max(50, state.ftpW) * state.step.targetFtpPct);
+        const targetW = getEffectiveStepTargetWatts(state.step, state.ftpW, biasPct);
         const lowW = Math.round(targetW * 0.90);
         const highW = Math.round(targetW * 1.10);
         const inGrace = state.elapsedSec - this.lastStepEnteredElapsed < this.stepGraceSec;
