@@ -47,7 +47,7 @@ export const WORLD_LOOKS: Record<CinematicWorldId, WorldLook> = {
 };
 
 /** Where each kind of tree grows. Views from the road toward the water stay open. */
-export function forestRule(id: CinematicWorldId, field: TerrainField, st: RoadStation[], kinds: TreeKind[]): { rule: ForestRule; used: number[] } {
+export function forestRule(id: CinematicWorldId, field: TerrainField, st: RoadStation[], kinds: Array<Pick<TreeKind, 'name'>>): { rule: ForestRule; used: number[] } {
   const k = (n: string): number => kindIndex(kinds, n);
   const coarse = st.filter((_, i) => i % 8 === 0);
   /** Signed distance to the road: negative on the water side (the rider's left in both worlds). */

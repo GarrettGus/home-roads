@@ -64,6 +64,9 @@ export class HomeRoadsWorldRenderer {
 
   /** Set while an invented route is loaded; it then does all the drawing. */
   private cinematic: CinematicWorld | null = null;
+  /** The invented route being put together, if any. A new object each time, so old attempts know they are over. */
+  private opening: { route: Route } | null = null;
+  private openingNote = document.createElement('div');
   private riderColor = '#e88c30';
 
   private currentRoute: Route | null = null;
@@ -114,6 +117,16 @@ export class HomeRoadsWorldRenderer {
     this.renderer.toneMappingExposure = 1.08;
     container.innerHTML = '';
     container.appendChild(this.renderer.domElement);
+    this.openingNote.style.cssText = 'position:absolute;inset:0;display:none;place-items:center;background:#10181c;color:#e9e4d8;font-weight:600';
+    this.openingNote.setAttribute('role', 'status');
+    container.appendChild(this.openingNote);
+    // Everything painted on the GPU (tree pictures, sky) is gone after this; three.js only brings back what came from files.
+    this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+      const route = this.cinematic?.route ?? this.opening?.route;
+      if (!route) return;
+      this.closeCinematicWorld();
+      void this.loadCinematicWorld(route);
+    });
 
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.FogExp2(0xc7d7e6, 0.00105);
@@ -342,6 +355,14 @@ export class HomeRoadsWorldRenderer {
     this.camInitialized = false;
     this.pacer.wake();
 
+    // The last world stays in memory until another is opened, so riding it again is instant.
+    if (route.cinematic && this.cinematic?.route === route) {
+      this.cinematic.restart();
+      this.resize();
+      return;
+    }
+    if (this.opening?.route === route) return;
+
     // material.dispose() leaves its textures on the GPU. Free the per-world ones
     // (satellite photo, cloned bump map, sign canvases) but keep the shared set.
     const sharedTextures = new Set<THREE.Texture>([
@@ -355,8 +376,7 @@ export class HomeRoadsWorldRenderer {
       this.worldGroup.remove(child);
       this.disposeObjectTree(child, sharedTextures);
     }
-    this.cinematic?.dispose();
-    this.cinematic = null;
+    this.closeCinematicWorld();
     this.buildingChunks = [];
     this.terrainMesh = null;
     this.hasSatelliteTerrain = false;
@@ -366,7 +386,7 @@ export class HomeRoadsWorldRenderer {
 
     if (route.cinematic) {
       this.riderGroup.visible = this.ghostGroup.visible = false;
-      this.loadCinematicWorld(route);
+      void this.loadCinematicWorld(route);
       return;
     }
     this.buildTerrainMesh(bake);
@@ -383,19 +403,40 @@ export class HomeRoadsWorldRenderer {
     this.updateRiderPosition(0, 0, 0, null);
   }
 
-  private loadCinematicWorld(route: Route): void {
-    const assets = preparedCinematicWorld(route);
-    if (!assets) {
-      // Normally ready by now; otherwise show the world as soon as it is.
-      prepareCinematicWorld(route).then(
-        () => { if (this.currentRoute === route && !this.cinematic) this.loadCinematicWorld(route); },
-        (err) => console.error('Could not load the cinematic world', err)
-      );
-      return;
+  private closeCinematicWorld(): void {
+    this.opening = null;
+    this.openingNote.style.display = 'none';
+    this.cinematic?.dispose();
+    this.cinematic = null;
+  }
+
+  /** Takes a few seconds, in short steps; the rest of the app works meanwhile. */
+  private async loadCinematicWorld(route: Route): Promise<void> {
+    const mine = (this.opening = { route }), live = (): boolean => this.opening === mine;
+    this.openingNote.textContent = 'Waiting for the light…';
+    this.openingNote.style.display = 'grid';
+    let world: CinematicWorld | null = null;
+    try {
+      const assets = preparedCinematicWorld(route) ?? (await prepareCinematicWorld(route));
+      if (!live()) return;
+      world = new CinematicWorld(this.renderer, assets, route, this.riderColor);
+      if (!(await world.open(() => [this.weather, this.timeOfDay], live))) return;
+      this.cinematic = world;
+      world = null;
+      this.cinematic.setRiderColor(this.riderColor);
+      this.cinematic.setEnvironment(this.weather, this.timeOfDay);
+      this.resize();
+      this.opening = null;
+      this.openingNote.style.display = 'none';
+      this.pacer.wake(); // a paused ride has nothing on the canvas yet
+    } catch (err) {
+      console.error('Could not load the cinematic world', err);
+      if (!live()) return;
+      this.opening = null; // choosing the route again tries again
+      this.openingNote.textContent = 'This world could not be loaded. Go back and open it again.';
+    } finally {
+      world?.dispose();
     }
-    this.cinematic = new CinematicWorld(this.renderer, assets, route, this.riderColor);
-    this.cinematic.setEnvironment(this.weather, this.timeOfDay);
-    this.resize();
   }
 
   /**
@@ -1588,7 +1629,7 @@ export class HomeRoadsWorldRenderer {
     }
 
     if (this.currentRoute.cinematic) {
-      if (this.flyThroughActive) {
+      if (this.flyThroughActive && this.cinematic) {
         this.flyThroughDist = (this.flyThroughDist + 34 * dt) % Math.max(100, this.currentRoute.lengthM);
       }
       this.cinematic?.update({
@@ -1721,7 +1762,7 @@ export class HomeRoadsWorldRenderer {
   public dispose(): void {
     this.resizeObserver.disconnect();
     document.removeEventListener('visibilitychange', this.wakeOnReturn);
-    this.cinematic?.dispose();
+    this.closeCinematicWorld();
     this.disposeObjectTree(this.worldGroup);
     this.disposeObjectTree(this.riderGroup);
     this.disposeObjectTree(this.ghostGroup);

@@ -274,6 +274,23 @@ export class CinematicSky {
   }
 
   bake(look: SkyLook): void {
+    this.paint(look);
+    const px = this.averages();
+    this.renderer.readRenderTargetPixels(this.avgRT, 0, 0, 32, 16, px);
+    this.useAmbient(px);
+    this.reflect();
+  }
+
+  /** The same, but the page stays free while the graphics hardware works through the clouds. */
+  async bakeSoon(look: SkyLook): Promise<void> {
+    this.paint(look);
+    const px = this.averages();
+    await this.renderer.readRenderTargetPixelsAsync(this.avgRT, 0, 0, 32, 16, px);
+    this.useAmbient(px);
+    this.reflect();
+  }
+
+  private paint(look: SkyLook): void {
     const el = THREE.MathUtils.degToRad(look.sunElevation), az = THREE.MathUtils.degToRad(look.sunAzimuth);
     this.sunDir.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el)).normalize();
     this.u.uSunDir.value.copy(this.sunDir);
@@ -323,14 +340,16 @@ export class CinematicSky {
     this.u.uSkyHaze.value = this.hazeRT.texture;
     (this.domeMat.uniforms.uDisc.value as THREE.Color).copy(this.sunLight).multiplyScalar(look.power < 0.5 ? 60 : 46);
 
-    this.measureAmbient();
+  }
+
+  private reflect(): void {
     this.envRT?.dispose();
     this.envRT = this.pmrem.fromEquirectangular(this.flatRT.texture);
     this.envMap = this.envRT.texture;
   }
 
-  /** Average sky radiance, so ground and foliage are filled by the sky that is actually there. */
-  private measureAmbient(): void {
+  /** Shrinks the sky to 32 x 16 pixels; returns the array to read them into. */
+  private averages(): Float32Array {
     renderQuad(
       this.renderer,
       this.avgRT,
@@ -343,8 +362,12 @@ export class CinematicSky {
        }`,
       { uSky: { value: this.flatRT.texture } }
     );
-    const w = 32, h = 16, px = new Float32Array(w * h * 4);
-    this.renderer.readRenderTargetPixels(this.avgRT, 0, 0, w, h, px);
+    return new Float32Array(32 * 16 * 4);
+  }
+
+  /** Average sky radiance, so ground and foliage are filled by the sky that is actually there. */
+  private useAmbient(px: Float32Array): void {
+    const w = 32, h = 16;
     let r = 0, g = 0, b = 0, sum = 0;
     for (let y = 0; y < h; y++) {
       const e = ((y + 0.5) / h) * (Math.PI / 2), k = Math.cos(e) * (0.35 + 0.65 * Math.sin(e));

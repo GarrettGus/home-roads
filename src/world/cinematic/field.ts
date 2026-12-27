@@ -100,7 +100,8 @@ export class TerrainField {
   private roadHash = new Map<number, number[]>();
   private coarse: number[] = [];
 
-  constructor(data: CinematicWorldData, heights: Float32Array, route: Route) {
+  /** @param shaped heights that already went through a TerrainField (scene units): used as they are. */
+  constructor(data: Pick<CinematicWorldData, 'grid' | 'waterY'>, heights: Float32Array, route: Pick<Route, 'points'>, shaped = false) {
     this.n = data.grid.n;
     this.minX = data.grid.minX;
     this.minZ = data.grid.minZ;
@@ -108,8 +109,7 @@ export class TerrainField {
     this.size = (this.n - 1) * this.cell;
     this.baseEle = route.points[0].ele;
     this.waterY = data.waterY - this.baseEle;
-    this.h = new Float32Array(heights.length);
-    for (let i = 0; i < heights.length; i++) this.h[i] = heights[i] - this.baseEle;
+    this.h = shaped ? heights : heights.map((v) => v - this.baseEle);
 
     const pts = route.points;
     this.roadX = Float32Array.from(pts, (p) => p.x);

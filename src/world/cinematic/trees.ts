@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CineUniforms, cinematize } from './glsl';
+import { CineUniforms, cinematize, renderQuad } from './glsl';
 import { TerrainField, seededRandom, smoothstep, valueNoise } from './field';
 
 export interface TreeKind {
@@ -14,15 +14,16 @@ export interface TreeKind {
 
 interface PackedPart { verts: number; tris: number; pos: number; nor: number; uv: number; idx: number }
 
-/** Reads trees.bin (see scripts/build-cinematic-trees.mjs). */
-export function decodeTrees(bytes: Uint8Array): TreeKind[] {
+/** Reads trees.bin (see scripts/build-cinematic-trees.mjs), pausing after each tree; see inSlices(). */
+export function* decodeTrees(bytes: Uint8Array): Generator<void, TreeKind[]> {
   const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
   const headLen = new DataView(buf).getUint32(0, true);
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, headLen))) as Array<
     Omit<TreeKind, 'branches' | 'leaves'> & { q: number; branches: PackedPart; leaves: PackedPart }
   >;
   const base = 4 + headLen;
-  return meta.map((m) => {
+  const kinds: TreeKind[] = [];
+  for (const m of meta) {
     const part = (p: PackedPart, leafy: boolean): THREE.BufferGeometry => {
       const q = new Int16Array(buf, base + p.pos, p.verts * 3), n8 = new Int8Array(buf, base + p.nor, p.verts * 4);
       const pos = new Float32Array(p.verts * 3), nor = new Float32Array(p.verts * 3);
@@ -40,8 +41,10 @@ export function decodeTrees(bytes: Uint8Array): TreeKind[] {
       g.setIndex(new THREE.BufferAttribute(new Uint16Array(buf, base + p.idx, p.tris * 3), 1));
       return g;
     };
-    return { name: m.name, height: m.height, radius: m.radius, leaf: m.leaf, bark: m.bark, branches: part(m.branches, false), leaves: part(m.leaves, true) };
-  });
+    kinds.push({ name: m.name, height: m.height, radius: m.radius, leaf: m.leaf, bark: m.bark, branches: part(m.branches, false), leaves: part(m.leaves, true) });
+    yield;
+  }
+  return kinds;
 }
 
 /** Leaf cards lit by their own facing look like confetti; lit as one soft crown they look like a tree. */
@@ -103,9 +106,11 @@ export function* scatterTrees(field: TerrainField, rule: ForestRule, seed: numbe
   return spots;
 }
 
-/** Where the forest is, as a texture: darkens the floor and colours far slopes. */
-export function createForestTexture(field: TerrainField, spots: TreeSpot[], rule: ForestRule): THREE.DataTexture {
-  const n = 512, wood = new Float32Array(n * n), gold = new Float32Array(n * n);
+const FOREST_N = 512;
+
+/** Where the forest is, as texture pixels: darkens the floor and colours far slopes. */
+export function forestPixels(field: TerrainField, spots: TreeSpot[], rule: ForestRule): Uint8Array<ArrayBuffer> {
+  const n = FOREST_N, wood = new Float32Array(n * n), gold = new Float32Array(n * n);
   const k = n / field.size;
   for (const s of spots) {
     const u = (s.x - field.minX) * k - 0.5, v = (s.z - field.minZ) * k - 0.5;
@@ -124,7 +129,10 @@ export function createForestTexture(field: TerrainField, spots: TreeSpot[], rule
     data[i * 2] = 255 * (1 - Math.exp(-wood[i] * 0.17));
     data[i * 2 + 1] = wood[i] > 0 ? (255 * gold[i]) / wood[i] : 0;
   }
-  const tex = new THREE.DataTexture(data, n, n, THREE.RGFormat);
+  return data;
+}
+export function createForestTexture(data: Uint8Array<ArrayBuffer>): THREE.DataTexture {
+  const tex = new THREE.DataTexture(data, FOREST_N, FOREST_N, THREE.RGFormat);
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
   tex.generateMipmaps = true;
@@ -135,6 +143,8 @@ export function createForestTexture(field: TerrainField, spots: TreeSpot[], rule
 /* ----------------------------- rendering ----------------------------- */
 
 const VIEWS = 8;
+/** Atlas pixels per tree and view. */
+const CELL_PX = 320;
 const WIND = /* glsl */ `
 vec3 cineWind(vec3 wp, float amt) {
   float g = 0.55 + 0.45 * sin(uTime * 0.5 + wp.x * 0.011 + wp.z * 0.007);
@@ -181,33 +191,38 @@ export class CinematicForest {
   private readonly nearCap = 40;
 
   constructor(
-    renderer: THREE.WebGLRenderer,
+    private renderer: THREE.WebGLRenderer,
     private u: CineUniforms,
     private kinds: TreeKind[],
-    tints: THREE.Vector4[],
-    tex: Record<string, THREE.Texture>,
-    spots: TreeSpot[],
+    private tints: THREE.Vector4[],
+    private tex: Record<string, THREE.Texture>,
+    private spots: TreeSpot[],
     /** Which kinds this world uses, in atlas-row order. */
     private used: number[]
   ) {
-    const rows = used.length;
-    const cell = 320;
     const make = (): THREE.WebGLRenderTarget =>
-      new THREE.WebGLRenderTarget(cell * VIEWS, cell * rows, {
+      new THREE.WebGLRenderTarget(CELL_PX * VIEWS, CELL_PX * used.length, {
         generateMipmaps: true,
         minFilter: THREE.LinearMipmapLinearFilter,
         magFilter: THREE.LinearFilter,
         anisotropy: 4,
-        samples: 4,
+        depthBuffer: false,
       });
     this.atlas = make();
     this.atlasN = make();
-    this.bakeAtlas(renderer, tex, cell);
+  }
 
+  /** Everything slow, with pauses; see inSlices(). */
+  *build(): Generator<void, void> {
+    const { tex, spots, used, tints } = this;
+    yield* this.bakeAtlas();
     const leafTint = { value: Array.from({ length: 8 }, (_, i) => tints[used[i] ?? 0] ?? new THREE.Vector4(1, 1, 1, 0)) };
-    this.buildImpostors(spots, leafTint);
+    yield* this.buildImpostors(spots, leafTint);
     this.buildNear(tex, leafTint);
+    yield;
+    let n = 0;
     for (const s of spots) {
+      if (++n % 4000 === 0) yield;
       const key = `${Math.floor(s.x / 48)}:${Math.floor(s.z / 48)}`;
       const list = this.cells.get(key);
       if (list) list.push(s);
@@ -221,7 +236,8 @@ export class CinematicForest {
   }
 
   /** Photographs each tree from eight sides into an albedo atlas and a normal atlas. */
-  private bakeAtlas(renderer: THREE.WebGLRenderer, tex: Record<string, THREE.Texture>, cell: number): void {
+  private *bakeAtlas(): Generator<void, void> {
+    const { renderer, tex } = this, cell = CELL_PX;
     const scene = new THREE.Scene();
     const cam = new THREE.OrthographicCamera();
     const frag = (what: string, leaf: boolean) => `
@@ -240,37 +256,52 @@ export class CinematicForest {
         // Square root spreads the dark greens over more of the 8 bits.
         fragmentShader: frag(normal ? `gl_FragColor = vec4(normalize(vN) * 0.5 + 0.5, ${leaf ? '1.0' : '0.5'});` : 'gl_FragColor = vec4(sqrt(c.rgb), 1.0);', leaf),
       });
-    const oldClear = renderer.getClearColor(new THREE.Color()), oldA = renderer.getClearAlpha(), auto = renderer.autoClear;
-    renderer.autoClear = false;
-    renderer.setClearColor(0x000000, 0);
-    for (const [target, normal] of [[this.atlas, false], [this.atlasN, true]] as const) {
-      target.scissorTest = false;
-      renderer.setRenderTarget(target);
-      renderer.clear();
-      this.used.forEach((ki, row) => {
-        const k = this.kinds[ki], f = this.frameOf(k);
-        const bm = mat(tex[`bark-${k.bark}-color`], false, normal), lm = mat(tex[`leaf-${k.leaf}`], true, normal);
-        const a = new THREE.Mesh(k.branches, bm), b = new THREE.Mesh(k.leaves, lm);
-        scene.add(a, b);
-        Object.assign(cam, { left: -f.w / 2, right: f.w / 2, bottom: 0, top: f.h, near: 0.1, far: 200 });
-        cam.updateProjectionMatrix();
-        for (let v = 0; v < VIEWS; v++) {
-          const an = (v / VIEWS) * Math.PI * 2;
-          cam.position.set(Math.cos(an) * 80, 0, Math.sin(an) * 80);
-          cam.lookAt(0, 0, 0);
-          target.viewport.set(v * cell, row * cell, cell, cell);
-          renderer.setRenderTarget(target);
-          renderer.render(scene, cam);
+    // Smoothed one row at a time: a multisampled buffer for the whole atlas would hold 150 MB for as long as the world lives.
+    const strip = new THREE.WebGLRenderTarget(cell * VIEWS, cell, { samples: 4, generateMipmaps: false });
+    const clear = new THREE.Color();
+    try {
+      for (const [target, normal] of [[this.atlas, false], [this.atlasN, true]] as const) {
+        for (const [row, ki] of this.used.entries()) {
+          const k = this.kinds[ki], f = this.frameOf(k);
+          const bm = mat(tex[`bark-${k.bark}-color`], false, normal), lm = mat(tex[`leaf-${k.leaf}`], true, normal);
+          const a = new THREE.Mesh(k.branches, bm), b = new THREE.Mesh(k.leaves, lm);
+          scene.add(a, b);
+          Object.assign(cam, { left: -f.w / 2, right: f.w / 2, bottom: 0, top: f.h, near: 0.1, far: 200 });
+          cam.updateProjectionMatrix();
+          // Others may draw during a pause, so the renderer is handed back as found.
+          const auto = renderer.autoClear, alpha = renderer.getClearAlpha();
+          renderer.getClearColor(clear);
+          renderer.autoClear = false;
+          renderer.setClearColor(0x000000, 0);
+          strip.viewport.set(0, 0, strip.width, strip.height);
+          renderer.setRenderTarget(strip);
+          renderer.clear();
+          for (let v = 0; v < VIEWS; v++) {
+            const an = (v / VIEWS) * Math.PI * 2;
+            cam.position.set(Math.cos(an) * 80, 0, Math.sin(an) * 80);
+            cam.lookAt(0, 0, 0);
+            strip.viewport.set(v * cell, 0, cell, cell);
+            renderer.setRenderTarget(strip);
+            renderer.render(scene, cam);
+          }
+          // Smaller sizes are made once, when the last row is in.
+          target.texture.generateMipmaps = row === this.used.length - 1;
+          // Not copyTextureToTexture(): in this version of three.js it stops working once the GPU has been reset.
+          target.viewport.set(0, row * cell, target.width, cell);
+          renderQuad(renderer, target, 'uniform sampler2D uFrom; uniform int uUp; void main() { gl_FragColor = texelFetch(uFrom, ivec2(gl_FragCoord.xy) - ivec2(0, uUp), 0); }', { uFrom: { value: strip.texture }, uUp: { value: row * cell } });
+          target.viewport.set(0, 0, target.width, target.height);
+          renderer.setRenderTarget(null);
+          renderer.setClearColor(clear, alpha);
+          renderer.autoClear = auto;
+          scene.remove(a, b);
+          bm.dispose();
+          lm.dispose();
+          yield;
         }
-        scene.remove(a, b);
-        bm.dispose();
-        lm.dispose();
-      });
-      target.viewport.set(0, 0, target.width, target.height);
+      }
+    } finally {
+      strip.dispose();
     }
-    renderer.setRenderTarget(null);
-    renderer.setClearColor(oldClear, oldA);
-    renderer.autoClear = auto;
   }
 
   private impostorPatch(key: string, leafTint: THREE.IUniform, shadow: boolean) {
@@ -305,7 +336,7 @@ export class CinematicForest {
     };
   }
 
-  private buildImpostors(spots: TreeSpot[], leafTint: THREE.IUniform): void {
+  private *buildImpostors(spots: TreeSpot[], leafTint: THREE.IUniform): Generator<void, void> {
     const quad = new THREE.PlaneGeometry(1, 1).translate(0, 0.5, 0);
     const mat = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide, alphaToCoverage: true });
     const patch = this.impostorPatch('impostor', leafTint, false);
@@ -361,7 +392,9 @@ export class CinematicForest {
     const row = new Map(this.used.map((k, i) => [k, i]));
     const chunk = 420;
     const chunks = new Map<string, TreeSpot[]>();
+    let n = 0;
     for (const s of spots) {
+      if (++n % 4000 === 0) yield;
       const key = `${Math.floor(s.x / chunk)}:${Math.floor(s.z / chunk)}`;
       const l = chunks.get(key);
       if (l) l.push(s);
@@ -392,6 +425,7 @@ export class CinematicForest {
       m.layers.enable(2);
       this.group.add(m);
       this.disposables.push(g);
+      yield;
     }
   }
 
@@ -521,7 +555,7 @@ export class CinematicForest {
 }
 
 /** Kinds by name, so worlds can be written without index arithmetic. */
-export function kindIndex(kinds: TreeKind[], name: string): number {
+export function kindIndex(kinds: Array<Pick<TreeKind, 'name'>>, name: string): number {
   const i = kinds.findIndex((k) => k.name === name);
   if (i < 0) throw new Error(`Unknown tree ${name}`);
   return i;
