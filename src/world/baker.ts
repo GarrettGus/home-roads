@@ -10,6 +10,7 @@ import {
   BakedTree,
   BakedWater,
   BakeSourceAttribution,
+  MapPart,
   Route,
   WorldBake,
 } from '../types';
@@ -26,7 +27,26 @@ export interface BakeOptions {
   corridorM?: number;
   pmtilesFile?: File;
   onProgress?: (p: BakeProgress) => void;
+  /** Downloads already under way for this route, shared by every build that needs them. */
+  downloads?: BakeDownloads;
+  /** Build without the photo, or without relief and streets, once these settle. */
+  giveUp?: { photo: Promise<unknown>; map: Promise<unknown> };
 }
+
+export interface BakeDownloads {
+  startedAt: number;
+  relief: Promise<unknown>;
+  tiles: Map<string, Float32Array>;
+  photo: Promise<string | undefined>;
+  streets: Promise<{ pack: PrebakedOsmPack | null; live: boolean }>;
+  /** Parts that did not fully arrive. Complete once the three promises have settled. */
+  failed: Set<MapPart>;
+}
+
+// Nobody waits for these: a rider starts without a late part (see BakeOptions.giveUp).
+// They only stop a dead host from holding the finished world back for good.
+const TILE_TIMEOUT_MS = 20000;
+const PACK_TIMEOUT_MS = 30000;
 
 // 6 rebuilds main's corridor-coverage bake (5) and applies the terrain and water fixes.
 export const BAKE_VERSION = 6;
@@ -121,13 +141,16 @@ function pointInPolygon(px: number, pz: number, poly: number[]): boolean {
  * Fetches an AWS Terrain Tile (Terrarium PNG) and decodes elevation in meters:
  * elevation = (R * 256 + G + B / 256) - 32768
  */
-async function fetchTerrariumTile(z: number, x: number, y: number): Promise<Float32Array | null> {
+async function fetchTerrariumTile(z: number, x: number, y: number, onFail: () => void): Promise<Float32Array | null> {
   const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 5500);
+  const timer = setTimeout(() => ctrl.abort(), TILE_TIMEOUT_MS);
   try {
     const resp = await fetch(url, { mode: 'cors', signal: ctrl.signal });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      if (resp.status !== 404) onFail();
+      return null;
+    }
     const blob = await resp.blob();
     const bitmap = await createImageBitmap(blob);
     try {
@@ -147,22 +170,17 @@ async function fetchTerrariumTile(z: number, x: number, y: number): Promise<Floa
       bitmap.close();
     }
   } catch {
+    onFail();
     return null;
   } finally {
     clearTimeout(timer);
   }
 }
 
-/**
- * Fetches real sub-meter aerial photography from Esri World Imagery and stitches it
- * cleanly at 2048x2048 onto the exact bounding box of the 3D terrain grid (minX..maxX, minZ..maxZ).
- */
-async function stitchSatelliteTexture(
-  route: Route,
-  terrain: BakedTerrainGrid
-): Promise<string | undefined> {
-  if (typeof document === 'undefined') return undefined;
+type TerrainBounds = Pick<BakedTerrainGrid, 'minX' | 'maxX' | 'minZ' | 'maxZ'>;
 
+/** Which aerial photo tiles cover the terrain, or null when the route is too large for one photo. */
+function photoTilePlan(route: Route, terrain: TerrainBounds) {
   const nw = localXZToLatLon(terrain.minX, terrain.minZ, route.originLat, route.originLon);
   const se = localXZToLatLon(terrain.maxX, terrain.maxZ, route.originLat, route.originLon);
 
@@ -188,7 +206,24 @@ async function stitchSatelliteTexture(
 
   const tilesX = maxTx - minTx + 1;
   const tilesY = maxTy - minTy + 1;
-  if (tilesX * tilesY > 64) return undefined;
+  if (tilesX * tilesY > 64) return null;
+  return { z, tl, br, minTx, maxTx, minTy, maxTy, tilesX, tilesY };
+}
+
+/**
+ * Fetches real sub-meter aerial photography from Esri World Imagery and stitches it
+ * cleanly at 2048x2048 onto the exact bounding box of the 3D terrain grid (minX..maxX, minZ..maxZ).
+ */
+async function stitchSatelliteTexture(
+  route: Route,
+  terrain: TerrainBounds,
+  onFail: () => void
+): Promise<string | undefined> {
+  if (typeof document === 'undefined') return undefined;
+
+  const plan = photoTilePlan(route, terrain);
+  if (!plan) return undefined;
+  const { z, tl, br, minTx, maxTx, minTy, maxTy, tilesX, tilesY } = plan;
 
   const jobs: Array<Promise<{ tx: number; ty: number; bmp: ImageBitmap | null }>> = [];
   for (let tx = minTx; tx <= maxTx; tx++) {
@@ -197,14 +232,18 @@ async function stitchSatelliteTexture(
       jobs.push(
         (async () => {
           const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 5500);
+          const timer = setTimeout(() => ctrl.abort(), TILE_TIMEOUT_MS);
           try {
-            const resp = await fetch(url, { mode: 'cors', signal: ctrl.signal });
-            if (!resp.ok) return { tx, ty, bmp: null };
+            const resp = await fetch(url, { mode: 'cors', signal: ctrl.signal, priority: 'low' });
+            if (!resp.ok) {
+              if (resp.status !== 404) onFail();
+              return { tx, ty, bmp: null };
+            }
             const blob = await resp.blob();
             const bmp = await createImageBitmap(blob);
             return { tx, ty, bmp };
           } catch {
+            onFail();
             return { tx, ty, bmp: null };
           } finally {
             clearTimeout(timer);
@@ -216,7 +255,10 @@ async function stitchSatelliteTexture(
 
   const results = await Promise.all(jobs);
   const loaded = results.filter((r) => r.bmp != null);
-  if (loaded.length === 0) return undefined;
+  if (loaded.length === 0) {
+    onFail();
+    return undefined;
+  }
 
   const stitchW = tilesX * 256;
   const stitchH = tilesY * 256;
@@ -250,7 +292,15 @@ async function stitchSatelliteTexture(
   octx.filter = 'contrast(1.10) saturate(1.14)';
   octx.drawImage(stitch, cropX, cropY, cropW, cropH, 0, 0, outSize, outSize);
 
-  return out.toDataURL('image/jpeg', 0.86);
+  // Compressed off the main thread: a rider may already be moving. Same bytes as toDataURL.
+  const blob = await new Promise<Blob | null>((res) => out.toBlob(res, 'image/jpeg', 0.86));
+  if (!blob) return undefined;
+  return new Promise((res) => {
+    const reader = new FileReader();
+    reader.onload = () => res(reader.result as string);
+    reader.onerror = () => res(undefined);
+    reader.readAsDataURL(blob);
+  });
 }
 
 /**
@@ -258,12 +308,14 @@ async function stitchSatelliteTexture(
  * (works reliably across dev server, production bundle, GitHub Pages subpaths, and offline PWA).
  */
 async function loadPrebakedOsmPack(routeId: string): Promise<PrebakedOsmPack | null> {
-  const key = `../data/osm-packs/${routeId}.json`;
-  const loader = OSM_PACK_LOADERS[key];
+  const loader = OSM_PACK_LOADERS[packKey(routeId)];
   if (!loader) return null;
   let mod: { default?: PrebakedOsmPack } | PrebakedOsmPack;
   try {
-    mod = await loader();
+    mod = await Promise.race([
+      loader(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), PACK_TIMEOUT_MS)),
+    ]);
   } catch {
     return null; // offline before this pack was ever fetched: bake without it
   }
@@ -278,7 +330,8 @@ async function loadPrebakedOsmPack(routeId: string): Promise<PrebakedOsmPack | n
  */
 async function fetchLiveOverpassPack(
   route: Route,
-  bbox: { south: number; west: number; north: number; east: number }
+  bbox: { south: number; west: number; north: number; east: number },
+  onFail: () => void
 ): Promise<PrebakedOsmPack | null> {
   const latSpan = bbox.north - bbox.south;
   const lonSpan = bbox.east - bbox.west;
@@ -291,17 +344,19 @@ async function fetchLiveOverpassPack(
   const b = `${bbox.south.toFixed(5)},${bbox.west.toFixed(5)},${bbox.north.toFixed(5)},${bbox.east.toFixed(5)}`;
   const query = `[out:json][timeout:14];(way["building"](around:160,${coordStr});way["natural"="water"](${b});way["waterway"="riverbank"](${b});way["natural"="wood"](around:200,${coordStr});way["leisure"="park"](around:200,${coordStr});way["highway"~"^(primary|secondary|tertiary|residential|cycleway)$"](around:120,${coordStr}););out body geom qt 1500;`;
 
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 11000);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 11000);
     const resp = await fetch('https://overpass-api.de/api/interpreter', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: `data=${encodeURIComponent(query)}`,
       signal: ctrl.signal,
     });
-    clearTimeout(timer);
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      onFail();
+      return null;
+    }
     const data = await resp.json();
     const elements = Array.isArray(data.elements) ? data.elements : [];
 
@@ -357,7 +412,10 @@ async function fetchLiveOverpassPack(
       landmarks,
     };
   } catch {
+    onFail();
     return null;
+  } finally {
+    clearTimeout(timer); // only now: the answer can stall after its headers
   }
 }
 
@@ -429,11 +487,7 @@ async function extractFromPMTiles(
   };
 }
 
-function buildTerrainGrid(
-  route: Route,
-  corridorM: number,
-  terrariumSampler: ((lat: number, lon: number) => number | null) | null
-): BakedTerrainGrid {
+function terrainBounds(route: Route, corridorM: number): TerrainBounds {
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
   for (const p of route.points) {
     if (p.x < minX) minX = p.x;
@@ -442,10 +496,15 @@ function buildTerrainGrid(
     if (p.z > maxZ) maxZ = p.z;
   }
   const pad = Math.min(corridorM, 420);
-  minX -= pad;
-  maxX += pad;
-  minZ -= pad;
-  maxZ += pad;
+  return { minX: minX - pad, maxX: maxX + pad, minZ: minZ - pad, maxZ: maxZ + pad };
+}
+
+function buildTerrainGrid(
+  route: Route,
+  corridorM: number,
+  terrariumSampler: ((lat: number, lon: number) => number | null) | null
+): BakedTerrainGrid {
+  const { minX, maxX, minZ, maxZ } = terrainBounds(route, corridorM);
 
   const cols = 88;
   const rows = 88;
@@ -674,6 +733,86 @@ async function bakeCinematicWorld(route: Route, options: BakeOptions): Promise<W
   };
 }
 
+function routeBbox(route: Route, corridorM: number) {
+  let south = 90, north = -90, west = 180, east = -180;
+  for (const p of route.points) {
+    if (p.lat < south) south = p.lat;
+    if (p.lat > north) north = p.lat;
+    if (p.lon < west) west = p.lon;
+    if (p.lon > east) east = p.lon;
+  }
+  const latPad = corridorM / 111132;
+  const lonPad = corridorM / (111319 * Math.cos((route.originLat * Math.PI) / 180));
+  return { south: south - latPad, north: north + latPad, west: west - lonPad, east: east + lonPad };
+}
+
+const TERRAIN_ZOOM = 12;
+const ESRI_SOURCE = {
+  name: 'Esri World Imagery (Maxar / Earthstar Geographics / USGS)',
+  license: 'Esri Master License / Attribution Required',
+  url: 'https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9',
+};
+const packKey = (routeId: string) => `../data/osm-packs/${routeId}.json`;
+
+/** Starts every map download at once: none of them needs another's result. */
+export function startBakeDownloads(
+  route: Route,
+  mode: BakeOptions['mode'],
+  corridorM = 500,
+  reuse?: Partial<BakeDownloads>
+): BakeDownloads {
+  const bbox = routeBbox(route, corridorM);
+  const failed = new Set<MapPart>();
+  const tiles = reuse?.tiles ?? new Map<string, Float32Array>();
+
+  const loadRelief = async () => {
+    const tl = latLonToTile(bbox.north, bbox.west, TERRAIN_ZOOM);
+    const br = latLonToTile(bbox.south, bbox.east, TERRAIN_ZOOM);
+    const fetches: Array<Promise<void>> = [];
+    const maxTx = Math.min(br.x, tl.x + 3);
+    const maxTy = Math.min(br.y, tl.y + 3);
+    for (let tx = tl.x; tx <= maxTx; tx++) {
+      for (let ty = tl.y; ty <= maxTy; ty++) {
+        fetches.push(
+          fetchTerrariumTile(TERRAIN_ZOOM, tx, ty, () => failed.add('relief')).then((h) => {
+            if (h) tiles.set(`${tx}:${ty}`, h);
+          })
+        );
+      }
+    }
+    await Promise.all(fetches);
+    if (tiles.size === 0) failed.add('relief');
+  };
+
+  const loadStreets = async () => {
+    if (mode === 'pmtiles') return { pack: null, live: false };
+    // Try instant prebaked real OSM corridor pack first (100% real Overpass data!)
+    const pack = await loadPrebakedOsmPack(route.id);
+    if (pack && mode !== 'live-osm') return { pack, live: false };
+    let liveFailed = false;
+    const live = await fetchLiveOverpassPack(route, bbox, () => (liveFailed = true));
+    if (live && (live.buildings.length > 0 || live.roads.length > 0 || live.water.length > 0)) {
+      return { pack: live, live: true };
+    }
+    if (!pack && (liveFailed || packKey(route.id) in OSM_PACK_LOADERS)) failed.add('streets');
+    return { pack, live: false };
+  };
+
+  return {
+    startedAt: Date.now(),
+    relief: reuse?.relief ?? loadRelief().catch(() => failed.add('relief')),
+    tiles,
+    photo:
+      reuse?.photo ??
+      stitchSatelliteTexture(route, terrainBounds(route, corridorM), () => failed.add('photo')).catch(() => {
+        failed.add('photo');
+        return undefined;
+      }),
+    streets: reuse?.streets ?? loadStreets(),
+    failed,
+  };
+}
+
 /**
  * Full Photorealistic World Baker:
  * Route -> Corridor -> AWS Terrarium Elevation + Esri Satellite Imagery + Real OSM Geometry (Prebaked Pack / Live Overpass / PMTiles)
@@ -690,16 +829,17 @@ export async function bakeWorldForRoute(
 
   progress({ stage: 'Buffering 500 m corridor…', pct: 8 });
 
-  let south = 90, north = -90, west = 180, east = -180;
-  for (const p of route.points) {
-    if (p.lat < south) south = p.lat;
-    if (p.lat > north) north = p.lat;
-    if (p.lon < west) west = p.lon;
-    if (p.lon > east) east = p.lon;
-  }
-  const latPad = corridorM / 111132;
-  const lonPad = corridorM / (111319 * Math.cos((route.originLat * Math.PI) / 180));
-  const bbox = { south: south - latPad, north: north + latPad, west: west - lonPad, east: east + lonPad };
+  const bbox = routeBbox(route, corridorM);
+  const dl = options.downloads ?? startBakeDownloads(route, options.mode, corridorM);
+  const missing = new Set<MapPart>();
+  const LATE = Symbol('late');
+  /** The part, or undefined when the rider should not wait for it any longer. */
+  const arrived = async <T>(job: Promise<T>, giveUp: Promise<unknown> | undefined, part: MapPart): Promise<T | undefined> => {
+    const got = await (giveUp ? Promise.race([job, giveUp.then((): typeof LATE => LATE)]) : job);
+    if (got !== LATE) return got as T;
+    missing.add(part);
+    return undefined;
+  };
 
   const sources: BakeSourceAttribution[] = [
     {
@@ -715,23 +855,10 @@ export async function bakeWorldForRoute(
   let terrariumSampler: ((lat: number, lon: number) => number | null) | null = null;
   let hasTerrarium = false;
   try {
-    const z = 12;
-    const tl = latLonToTile(bbox.north, bbox.west, z);
-    const br = latLonToTile(bbox.south, bbox.east, z);
-    const tileCache = new Map<string, Float32Array>();
-    const fetches: Array<Promise<void>> = [];
-    const maxTx = Math.min(br.x, tl.x + 3);
-    const maxTy = Math.min(br.y, tl.y + 3);
-    for (let tx = tl.x; tx <= maxTx; tx++) {
-      for (let ty = tl.y; ty <= maxTy; ty++) {
-        fetches.push(
-          fetchTerrariumTile(z, tx, ty).then((h) => {
-            if (h) tileCache.set(`${tx}:${ty}`, h);
-          })
-        );
-      }
-    }
-    await Promise.all(fetches);
+    const z = TERRAIN_ZOOM;
+    await arrived(dl.relief, options.giveUp?.map, 'relief');
+    // Half the tiles would leave a cliff where they end, so late relief is left out whole.
+    const tileCache = missing.has('relief') ? new Map<string, Float32Array>() : dl.tiles;
     if (tileCache.size > 0) {
       hasTerrarium = true;
       sources.push({
@@ -762,15 +889,10 @@ export async function bakeWorldForRoute(
 
   // 2. Stitch real sub-meter Esri World Imagery aerial photography onto the terrain!
   progress({ stage: 'Draping real Esri World Imagery aerial photos onto 3D terrain…', pct: 52 });
-  const satUrl = await stitchSatelliteTexture(route, terrain);
+  const satUrl = await arrived(dl.photo, options.giveUp?.photo, 'photo');
   if (satUrl) {
     terrain.satelliteDataUrl = satUrl;
-    sources.push({
-      name: 'Esri World Imagery (Maxar / Earthstar Geographics / USGS)',
-      license: 'Esri Master License / Attribution Required',
-      url: 'https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9',
-      fetchedAt: nowIso,
-    });
+    sources.push({ ...ESRI_SOURCE, fetchedAt: nowIso });
   }
 
   // 3. Load Real OpenStreetMap Geometry (PMTiles -> Prebaked Pack -> Live Overpass)
@@ -787,18 +909,11 @@ export async function bakeWorldForRoute(
       fetchedAt: nowIso,
     });
   } else {
-    // Try instant prebaked real OSM corridor pack first (100% real Overpass data!)
-    osmPack = await loadPrebakedOsmPack(route.id);
+    const streets = await arrived(dl.streets, options.giveUp?.map, 'streets');
+    osmPack = streets?.pack ?? null;
     // Report where the geometry actually came from: the bundled pack unless a
     // live Overpass fetch replaced it.
-    effectiveMode = 'curated-offline';
-    if (!osmPack || options.mode === 'live-osm') {
-      const live = await fetchLiveOverpassPack(route, bbox);
-      if (live && (live.buildings.length > 0 || live.roads.length > 0 || live.water.length > 0)) {
-        osmPack = live;
-        effectiveMode = 'live-osm';
-      }
-    }
+    effectiveMode = streets?.live ? 'live-osm' : 'curated-offline';
     if (osmPack) {
       sources.push({
         name: osmPack.source || 'OpenStreetMap Overpass API',
@@ -1062,7 +1177,95 @@ export async function bakeWorldForRoute(
     },
   };
 
+  for (const part of dl.failed) missing.add(part);
+  if (missing.size > 0) bake.partial = { missing: [...missing], tries: 1, retryAt: nowIso };
+
   bake.sizeBytes = JSON.stringify(bake).length;
   progress({ stage: 'Real OSM + Satellite 3D world cached!', pct: 100 });
   return bake;
+}
+
+const HOUR_MS = 3600000;
+
+/** The same world with its aerial photo added. Nothing else depends on the photo. */
+function withPhoto(bake: WorldBake, url: string): WorldBake {
+  const sources = bake.sources.filter((s) => s.url !== ESRI_SOURCE.url);
+  const next: WorldBake = {
+    ...bake,
+    sources: [...sources, { ...ESRI_SOURCE, fetchedAt: new Date().toISOString() }],
+    sizeBytes: 0,
+    terrain: { ...bake.terrain, satelliteDataUrl: url },
+  };
+  if (bake.realOsmCount) next.realOsmCount = { ...bake.realOsmCount, hasSatellite: true };
+  delete next.partial;
+  next.sizeBytes = JSON.stringify(next).length;
+  return next;
+}
+
+/**
+ * Parts a stored world still lacks. Worlds stored before `partial` existed are judged by
+ * what they contain, so one made during an outage is completed too.
+ */
+export function missingParts(route: Route, bake: WorldBake): MapPart[] {
+  if (route.cinematic) return [];
+  let missing = bake.partial?.missing;
+  if (!missing) {
+    missing = [];
+    const count = bake.realOsmCount;
+    if (count && !count.hasTerrarium) missing.push('relief');
+    if (count && !count.hasSatellite && photoTilePlan(route, bake.terrain)) missing.push('photo');
+    if (count && count.buildings + count.roads === 0 && packKey(route.id) in OSM_PACK_LOADERS) missing.push('streets');
+  }
+  // A PMTiles file is gone after its bake, and a live bake the rider asked for must not turn
+  // back into the bundled streets, so those worlds can only gain the photo.
+  const keepStreets = bake.mode === 'pmtiles' || (bake.mode === 'live-osm' && packKey(route.id) in OSM_PACK_LOADERS);
+  return keepStreets ? missing.filter((p) => p === 'photo') : missing;
+}
+
+export function repairIsDue(route: Route, bake: WorldBake, now = Date.now()): boolean {
+  return missingParts(route, bake).length > 0 && !(now < Date.parse(bake.partial?.retryAt ?? ''));
+}
+
+/** Downloads only what the world lacks: with everything else there, that is just the photo. */
+export function startRepairDownloads(route: Route, bake: WorldBake): BakeDownloads {
+  const missing = missingParts(route, bake);
+  const none: Partial<BakeDownloads> = {};
+  if (!missing.includes('photo')) none.photo = Promise.resolve(bake.terrain.satelliteDataUrl);
+  if (missing.every((p) => p === 'photo')) {
+    none.relief = Promise.resolve();
+    none.streets = Promise.resolve({ pack: null, live: false });
+  }
+  return startBakeDownloads(route, 'curated-offline', bake.corridorM, none);
+}
+
+/**
+ * Completes a stored world. Never returns less than it was given: what is still missing is
+ * asked for again on the next visit, then after an hour, six hours, 36 hours and weekly, so a
+ * host that is blocked for good costs next to nothing.
+ */
+export async function repairBake(route: Route, bake: WorldBake, downloads: BakeDownloads): Promise<WorldBake> {
+  const missing = missingParts(route, bake);
+  let best = bake;
+  let still = missing;
+  if (missing.some((p) => p !== 'photo')) {
+    const next = await bakeWorldForRoute(route, { mode: 'curated-offline', corridorM: bake.corridorM, downloads });
+    const lacks = next.partial?.missing ?? [];
+    if (lacks.every((p) => missing.includes(p)) && (lacks.length < missing.length || next.sizeBytes > bake.sizeBytes)) {
+      best = next;
+      still = lacks;
+    }
+  }
+  const url = await downloads.photo;
+  if (url && !best.terrain.satelliteDataUrl) best = withPhoto(best, url);
+  if (url && !downloads.failed.has('photo')) {
+    if (best.terrain.satelliteDataUrl !== url) best = withPhoto(best, url);
+    still = still.filter((p) => p !== 'photo');
+  }
+  if (still.length === 0) {
+    const { partial: _done, ...whole } = best;
+    return whole;
+  }
+  const tries = (bake.partial?.tries ?? 0) + 1;
+  const waitMs = tries < 2 ? 0 : Math.min(168 * HOUR_MS, HOUR_MS * 6 ** (tries - 2));
+  return { ...best, partial: { missing: still, tries, retryAt: new Date(Date.now() + waitMs).toISOString() } };
 }

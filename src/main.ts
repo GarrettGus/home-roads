@@ -17,7 +17,16 @@ import {
 import { ActiveRideCheckpoint, DEFAULT_SETTINGS, localStore, newestFirst } from './storage/db';
 import { BluetoothManager } from './ble/bluetooth';
 import { LearnedResistanceMap } from './engine/resistanceMap';
-import { BAKE_VERSION, bakeWorldForRoute, BakeProgress } from './world/baker';
+import {
+  BAKE_VERSION,
+  BakeDownloads,
+  bakeWorldForRoute,
+  BakeProgress,
+  repairBake,
+  repairIsDue,
+  startBakeDownloads,
+  startRepairDownloads,
+} from './world/baker';
 import { preparedCinematicWorld } from './world/cinematic/assets';
 import { parseCustomWorkoutSteps } from './engine/workoutSteps';
 import { pickGhostRide } from './engine/ghost';
@@ -66,6 +75,12 @@ import {
 
 type TabId = 'routes' | 'preride' | 'weekly' | 'workouts' | 'profiles';
 
+// How long a rider who pressed Ride waits for map downloads. The photo can be added while riding,
+// so it gets a moment. Relief and streets cannot (the ground would move), so they get longer,
+// counted from when their download began: usually over before Ride is pressed.
+const PHOTO_WAIT_MS = 800;
+const MAP_WAIT_MS = 3000;
+
 class HomeRoadsApp {
   private root: HTMLElement;
   private ble = new BluetoothManager();
@@ -105,7 +120,9 @@ class HomeRoadsApp {
 
   private bakingProgress: BakeProgress | null = null;
   private bakesInFlight = new Map<string, Promise<WorldBake>>();
-  private launchingRide = false;
+  private bakeDownloads = new Map<string, BakeDownloads>();
+  /** What the rider last asked to open; an earlier one still loading is dropped. */
+  private opening: string | null = null;
   private pendingCheckpoint: ActiveRideCheckpoint | null = null;
   private lastRideFinish: RideFinishResult | null = null;
   private showCreditsModal = false;
@@ -299,12 +316,14 @@ class HomeRoadsApp {
   private ensureBaked(route: Route, mode: 'curated-offline' | 'live-osm' | 'pmtiles' = 'curated-offline', pmtilesFile?: File): Promise<WorldBake> {
     const existing = this.bakes.get(route.id);
     if (!route.cinematic && mode === 'curated-offline' && existing && existing.bakeVersion >= BAKE_VERSION) {
+      this.repairInBackground(route, existing);
       return Promise.resolve(existing);
     }
     // A ride or preview started while the same world is still baking waits for
     // that bake instead of starting a second one.
     const key = `${route.id}:${mode}`;
-    const inFlight = this.bakesInFlight.get(key);
+    const inFlight =
+      this.bakesInFlight.get(key) ?? (mode === 'curated-offline' ? this.bakesInFlight.get(`${route.id}:live-osm`) : undefined);
     if (inFlight) return inFlight;
     const job = this.runBake(route, mode, pmtilesFile).finally(() => this.bakesInFlight.delete(key));
     this.bakesInFlight.set(key, job);
@@ -319,9 +338,17 @@ class HomeRoadsApp {
     }
 
     let bake: WorldBake;
+    let downloads: BakeDownloads | undefined;
     try {
+      if (!route.cinematic) {
+        // A live bake pressed while the first bake is running shares its relief and photo.
+        const running = this.bakeDownloads.get(route.id);
+        downloads = startBakeDownloads(route, mode, undefined, running && { relief: running.relief, tiles: running.tiles, photo: running.photo });
+        this.bakeDownloads.set(route.id, downloads);
+      }
       bake = await bakeWorldForRoute(route, {
         mode,
+        downloads,
         pmtilesFile,
         onProgress: (p) => {
           this.bakingProgress = p;
@@ -349,12 +376,85 @@ class HomeRoadsApp {
       this.toast(`Could not build the 3D world for "${route.name}": ${(err as Error).message}`);
       this.render();
       throw err;
+    } finally {
+      if (this.bakeDownloads.get(route.id) === downloads) this.bakeDownloads.delete(route.id);
     }
     this.bakingProgress = null;
+    if (this.rideController.active) return bake; // the page is drawn again when the ride ends
     const satTag = bake.realOsmCount?.hasSatellite ? ' + Esri Satellite' : '';
-    this.toast(`Baked "${route.name}" (${bake.buildings.length} real OSM buildings, ${bake.crossRoads?.length ?? 0} streets${satTag})`);
+    this.toast(`Baked "${route.name}" (${bake.buildings.length} real OSM buildings, ${bake.crossRoads?.length ?? 0} streets${satTag})${bake.partial ? '. Some map data did not load and will be added on a later visit.' : ''}`);
     this.render();
     return bake;
+  }
+
+  /** Fetches what an earlier outage left out of a stored world, without holding anything up. */
+  private repairInBackground(route: Route, bake: WorldBake): void {
+    if (this.bakeDownloads.has(route.id) || !navigator.onLine || !repairIsDue(route, bake)) return;
+    const downloads = startRepairDownloads(route, bake);
+    this.bakeDownloads.set(route.id, downloads);
+    repairBake(route, bake, downloads)
+      .then(async (fixed) => {
+        if (this.bakes.get(route.id) !== bake) return; // baked again meanwhile
+        this.bakes.set(route.id, fixed);
+        if (!this.rideController.active) this.render();
+        await localStore.saveBake(fixed);
+      })
+      .catch((err) => console.warn('Could not complete world', err))
+      .finally(() => {
+        if (this.bakeDownloads.get(route.id) === downloads) this.bakeDownloads.delete(route.id);
+      });
+  }
+
+  /**
+   * The world for a rider who is waiting: the finished one if it is ready soon, else one built
+   * from what has arrived. The full bake carries on and is kept for the next ride.
+   * `photo` is set when the photo is still on its way.
+   */
+  private async worldToOpen(route: Route): Promise<{ bake: WorldBake; photo?: BakeDownloads['photo'] }> {
+    const full = this.ensureBaked(route, 'curated-offline');
+    const downloads = this.bakeDownloads.get(route.id);
+    if (route.cinematic || !downloads) return { bake: await full };
+    const stored = this.bakes.get(route.id);
+    const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    let bake: WorldBake;
+    if (stored && stored.bakeVersion >= BAKE_VERSION) {
+      bake = stored;
+    } else {
+      const photo = wait(PHOTO_WAIT_MS);
+      const map = wait(Math.max(PHOTO_WAIT_MS, downloads.startedAt + MAP_WAIT_MS - Date.now()));
+      let done = false;
+      const finished = full.finally(() => (done = true));
+      const quick = photo.then(() =>
+        done ? full : bakeWorldForRoute(route, { mode: 'curated-offline', downloads, giveUp: { photo, map } })
+      );
+      bake = await Promise.race([finished, quick]);
+    }
+    return { bake, photo: bake.terrain.satelliteDataUrl ? undefined : downloads.photo };
+  }
+
+  /**
+   * Opens a ride or fly-through as soon as its world is usable. Only the latest request opens,
+   * so a slow earlier one cannot replace a ride that has started.
+   */
+  private async openWorld<T>(
+    key: string,
+    route: Route,
+    prepare: () => Promise<T> | T,
+    start: (bake: WorldBake, prepared: T) => void
+  ): Promise<void> {
+    if (this.opening === key) return;
+    this.opening = key;
+    try {
+      const { bake, photo } = await this.worldToOpen(route);
+      const prepared = await prepare();
+      if (this.opening !== key) return;
+      start(bake, prepared);
+      void photo?.then((url) => url && this.rideController.addLatePhoto(bake, url));
+    } catch (err) {
+      console.warn('Could not open the world', err); // runBake already told the rider
+    } finally {
+      if (this.opening === key) this.opening = null;
+    }
   }
 
   /** For buttons that only start a bake: runBake already reports a failure. */
@@ -363,33 +463,24 @@ class HomeRoadsApp {
   }
 
   private async launchRide(resume?: ActiveRideCheckpoint): Promise<void> {
-    if (this.launchingRide) return;
-    this.launchingRide = true;
-    try {
-      const route = resume
-        ? this.routes.find((r) => r.id === resume.routeId) || this.selectedRoute
-        : this.selectedRoute;
-      const profile = resume
-        ? this.profiles.find((p) => p.id === resume.profileId) || this.activeProfile
-        : this.activeProfile;
-      const workout = resume?.workoutId
-        ? this.workouts.find((w) => w.id === resume.workoutId) || this.selectedWorkout
-        : this.selectedWorkout;
+    const route = resume
+      ? this.routes.find((r) => r.id === resume.routeId) || this.selectedRoute
+      : this.selectedRoute;
+    const profile = resume
+      ? this.profiles.find((p) => p.id === resume.profileId) || this.activeProfile
+      : this.activeProfile;
+    const workout = resume?.workoutId
+      ? this.workouts.find((w) => w.id === resume.workoutId) || this.selectedWorkout
+      : this.selectedWorkout;
 
-      // Auto-start desk simulator if no BLE bridge is connected yet so user can pedal immediately!
-      if (!this.telemetry.bridgeConnected) {
-        this.ble.startSimulator(profile.kidMode ? 35 : 55, profile.kidMode ? 76 : 84);
-        this.toast('Started built-in Peloton Bridge Simulator (pair real BLE bridge anytime in Pre-Ride).');
-      }
+    // Auto-start desk simulator if no BLE bridge is connected yet so user can pedal immediately!
+    if (!this.telemetry.bridgeConnected) {
+      this.ble.startSimulator(profile.kidMode ? 35 : 55, profile.kidMode ? 76 : 84);
+      this.toast('Started built-in Peloton Bridge Simulator (pair real BLE bridge anytime in Pre-Ride).');
+    }
 
-      let bake: WorldBake;
-      try {
-        bake = await this.ensureBaked(route, 'curated-offline');
-      } catch {
-        return; // runBake already told the rider
-      }
-
-      // Pick ghost source ride if enabled (null: steady pacer)
+    // Pick ghost source ride if enabled (null: steady pacer)
+    const loadGhost = async (): Promise<Ride | null> => {
       let ghostSourceRide: Ride | null = null;
       if (this.ghostConfig.enabled) {
         if (this.rideIndexing) {
@@ -403,7 +494,10 @@ class HomeRoadsApp {
           console.warn('Could not read the ghost ride', err);
         }
       }
+      return ghostSourceRide;
+    };
 
+    await this.openWorld(`ride:${resume?.startTime ?? ''}:${route.id}`, route, loadGhost, (bake, ghostSourceRide) => {
       this.rideController.startRide({
         profile,
         route,
@@ -414,9 +508,7 @@ class HomeRoadsApp {
         settings: this.settings,
         resumeCheckpoint: resume,
       });
-    } finally {
-      this.launchingRide = false;
-    }
+    });
   }
 
   private render(): void {
@@ -1264,8 +1356,9 @@ class HomeRoadsApp {
 
       shell.querySelector('#preview-selected-btn')?.addEventListener('click', async () => {
         const route = this.selectedRoute;
-        const bake = await this.ensureBaked(route, 'curated-offline').catch(() => null);
-        if (bake) this.rideController.startPreviewFlyThrough(route, bake, this.settings);
+        await this.openWorld(`preview:${route.id}`, route, () => null, (bake) =>
+          this.rideController.startPreviewFlyThrough(route, bake, this.settings)
+        );
       });
 
       shell.querySelectorAll('[data-select-route]').forEach((btn) => {
@@ -1288,8 +1381,9 @@ class HomeRoadsApp {
           const route = this.routes.find((r) => r.id === id);
           if (!route) return;
           this.selectedRouteId = id;
-          const bake = await this.ensureBaked(route, 'curated-offline').catch(() => null);
-          if (bake) this.rideController.startPreviewFlyThrough(route, bake, this.settings);
+          await this.openWorld(`preview:${route.id}`, route, () => null, (bake) =>
+            this.rideController.startPreviewFlyThrough(route, bake, this.settings)
+          );
         });
       });
 
@@ -1313,6 +1407,7 @@ class HomeRoadsApp {
             this.showImportDrawer = false;
             this.toast(`Imported "${route.name}" (${route.points.length} resampled points)`);
             this.render();
+            this.bakeInBackground(route, 'curated-offline');
           } catch (err) {
             this.toast(`Import failed: ${(err as Error).message}`);
           }
@@ -1358,6 +1453,7 @@ class HomeRoadsApp {
               this.showImportDrawer = false;
               this.toast(`Saved drawn route "${route.name}"!`);
               this.render();
+              this.bakeInBackground(route, 'curated-offline');
             } catch (err) {
               this.toast((err as Error).message);
             }

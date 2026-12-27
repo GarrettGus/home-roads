@@ -141,6 +141,9 @@ export interface BakeSourceAttribution {
   fetchedAt: string;
 }
 
+/** The separately downloaded parts of a world. */
+export type MapPart = 'relief' | 'photo' | 'streets';
+
 export interface WorldBake {
   routeId: string;
   bakeVersion: number;
@@ -166,6 +169,8 @@ export interface WorldBake {
     hasSatellite: boolean;
     hasTerrarium: boolean;
   };
+  /** Set when a map download failed: the world is usable now and completed on a later visit. */
+  partial?: { missing: MapPart[]; tries: number; retryAt: string };
 }
 
 export interface RideSample {

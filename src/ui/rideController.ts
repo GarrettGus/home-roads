@@ -166,6 +166,16 @@ export class RideController {
     this.loop();
   }
 
+  /** True while a ride or fly-through is on screen. */
+  public get active(): boolean {
+    return this.isActive;
+  }
+
+  /** The aerial photo for a world that was opened without it. Ignored once that world is closed. */
+  public addLatePhoto(bake: WorldBake, url: string): void {
+    if (this.isActive) this.renderer?.addLatePhoto(bake, url).catch(() => {});
+  }
+
   public startRide(opts: RideLaunchOptions): void {
     this.stopLoop();
     this.profile = opts.profile;
