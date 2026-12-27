@@ -1,9 +1,33 @@
 import { Decoder, Encoder, Profile, Stream, Utils } from '@garmin/fitsdk';
 import { Ride, RideSample, Route } from '../types';
-import { processRawRoute, RawWaypoint } from './routeProcessor';
+import { haversineM, processRawRoute, RawWaypoint } from './routeProcessor';
 
 const DEG_TO_SEMICIRCLES = 2147483648 / 180;
 const SEMICIRCLES_TO_DEG = 180 / 2147483648;
+
+/**
+ * Detects a GPS wrap teleport between consecutive samples (e.g. a looped point-to-point
+ * route wrapping from the finish back to the start in a single second).
+ */
+export function isGpsLapTeleport(prev: RideSample, curr: RideSample): boolean {
+  const geoJumpM = haversineM(prev.lat, prev.lon, curr.lat, curr.lon);
+  const dDist = Math.abs(curr.distanceM - prev.distanceM);
+  return Number.isFinite(geoJumpM) && geoJumpM > Math.max(150, dDist * 3 + 50);
+}
+
+/** Splits ride samples into contiguous GPS segments at lap-wrap teleports. */
+export function splitGpsLapSegments(samples: RideSample[]): RideSample[][] {
+  if (samples.length === 0) return [];
+  const segments: RideSample[][] = [[samples[0]]];
+  for (let i = 1; i < samples.length; i++) {
+    if (isGpsLapTeleport(samples[i - 1], samples[i])) {
+      segments.push([samples[i]]);
+    } else {
+      segments[segments.length - 1].push(samples[i]);
+    }
+  }
+  return segments;
+}
 
 type FitMesgPayload = Parameters<Encoder['writeMesg']>[0];
 
@@ -177,10 +201,14 @@ function directMatchesSdk(): boolean {
  * might not give the SDK's exact bytes, the SDK encodes the whole ride: slow but right.
  */
 export function encodeRideToFit(ride: Ride): Uint8Array {
-  try {
-    if (directMatchesSdk()) return encodeRideDirect(ride);
-  } catch {
-    // Not encodable directly; the SDK decides whether it is encodable at all.
+  const hasLoopTeleports =
+    Boolean(ride.loopRoute) && splitGpsLapSegments(ride.samples).length > 1;
+  if (!hasLoopTeleports) {
+    try {
+      if (directMatchesSdk()) return encodeRideDirect(ride);
+    } catch {
+      // Not encodable directly; the SDK decides whether it is encodable at all.
+    }
   }
   return encodeRideWithSdk(ride);
 }
@@ -225,48 +253,125 @@ export function encodeRideWithSdk(ride: Ride): Uint8Array {
     sourceType: 'local',
   });
 
-  // 2. Timer start event
-  writeFitMesg(encoder, {
-    mesgNum: Profile.MesgNum.EVENT,
-    timestamp: startFitTime,
-    event: 'timer',
-    eventType: 'start',
-  });
+  // 2–5. Timer events, 1 Hz Record messages, and Lap message(s)
+  const loopSegments = ride.loopRoute ? splitGpsLapSegments(ride.samples) : null;
+  const multiLap = loopSegments != null && loopSegments.length > 1;
 
-  // 3. 1 Hz Record messages
-  for (const s of ride.samples) {
-    writeFitMesg(encoder, recordMesg(s, startDate.getTime()));
+  if (!multiLap) {
+    // Standard single-lap activity (byte-for-byte compatible with encodeRideDirect)
+    writeFitMesg(encoder, {
+      mesgNum: Profile.MesgNum.EVENT,
+      timestamp: startFitTime,
+      event: 'timer',
+      eventType: 'start',
+    });
+
+    for (const s of ride.samples) {
+      writeFitMesg(encoder, recordMesg(s, startDate.getTime()));
+    }
+
+    writeFitMesg(encoder, {
+      mesgNum: Profile.MesgNum.EVENT,
+      timestamp: endFitTime,
+      event: 'timer',
+      eventType: 'stopAll',
+    });
+
+    const lapMesg: Record<string, unknown> & { mesgNum: number } = {
+      mesgNum: Profile.MesgNum.LAP,
+      timestamp: endFitTime,
+      startTime: startFitTime,
+      totalElapsedTime: ride.durationSec,
+      totalTimerTime: ride.durationSec,
+      totalDistance: Number(ride.distanceM.toFixed(2)),
+      totalAscent: Math.round(ride.ascentM),
+      avgPower: Math.round(ride.avgPowerW),
+      maxPower: Math.round(ride.maxPowerW),
+      avgCadence: Math.round(ride.avgCadenceRpm),
+      avgSpeed: Number(ride.avgSpeedMps.toFixed(3)),
+      enhancedAvgSpeed: Number(ride.avgSpeedMps.toFixed(3)),
+      sport: 'cycling',
+      subSport: 'virtualActivity',
+    };
+    if (ride.avgHrBpm != null && ride.avgHrBpm > 0) {
+      lapMesg.avgHeartRate = Math.round(ride.avgHrBpm);
+    }
+    writeFitMesg(encoder, lapMesg);
+  } else {
+    // Multi-lap looped ride with GPS wrap boundaries: bracket each lap with timer
+    // stop/start events and individual LAP messages so downstream platforms don't
+    // draw a straight teleport line across the map.
+    const startMs = startDate.getTime();
+    for (let segIdx = 0; segIdx < loopSegments.length; segIdx++) {
+      const seg = loopSegments[segIdx];
+      const segFirst = seg[0];
+      const segLast = seg[seg.length - 1];
+      const segStartFit =
+        segIdx === 0
+          ? startFitTime
+          : Utils.convertDateToDateTime(new Date(startMs + Math.round(segFirst.t * 1000)));
+      const segEndFit =
+        segIdx === loopSegments.length - 1
+          ? endFitTime
+          : Utils.convertDateToDateTime(new Date(startMs + Math.round(segLast.t * 1000)));
+
+      writeFitMesg(encoder, {
+        mesgNum: Profile.MesgNum.EVENT,
+        timestamp: segStartFit,
+        event: 'timer',
+        eventType: 'start',
+      });
+
+      for (const s of seg) {
+        writeFitMesg(encoder, recordMesg(s, startMs));
+      }
+
+      writeFitMesg(encoder, {
+        mesgNum: Profile.MesgNum.EVENT,
+        timestamp: segEndFit,
+        event: 'timer',
+        eventType: segIdx === loopSegments.length - 1 ? 'stopAll' : 'stop',
+      });
+
+      const lapDur = Math.max(1, Math.round(segLast.t - segFirst.t) || seg.length);
+      const lapDist = Math.max(0, segLast.distanceM - segFirst.distanceM);
+      let lapAscent = 0;
+      for (let i = 1; i < seg.length; i++) {
+        const de = seg[i].elevationM - seg[i - 1].elevationM;
+        if (de > 0) lapAscent += de;
+      }
+      const lapAvgPower = Math.round(seg.reduce((acc, s) => acc + s.power, 0) / seg.length);
+      const lapMaxPower = Math.max(...seg.map((s) => Math.round(s.power)));
+      const lapAvgCad = Math.round(seg.reduce((acc, s) => acc + s.cadence, 0) / seg.length);
+      const lapSpeed = Number((lapDist / lapDur).toFixed(3));
+      const lapHrSamples = seg.filter(hasHeartRate);
+      const lapAvgHr =
+        lapHrSamples.length > 0
+          ? Math.round(lapHrSamples.reduce((acc, s) => acc + (s.hr as number), 0) / lapHrSamples.length)
+          : null;
+
+      const lapMesg: Record<string, unknown> & { mesgNum: number } = {
+        mesgNum: Profile.MesgNum.LAP,
+        timestamp: segEndFit,
+        startTime: segStartFit,
+        totalElapsedTime: lapDur,
+        totalTimerTime: lapDur,
+        totalDistance: Number(lapDist.toFixed(2)),
+        totalAscent: Math.round(lapAscent),
+        avgPower: lapAvgPower,
+        maxPower: lapMaxPower,
+        avgCadence: lapAvgCad,
+        avgSpeed: lapSpeed,
+        enhancedAvgSpeed: lapSpeed,
+        sport: 'cycling',
+        subSport: 'virtualActivity',
+      };
+      if (lapAvgHr != null && lapAvgHr > 0) {
+        lapMesg.avgHeartRate = lapAvgHr;
+      }
+      writeFitMesg(encoder, lapMesg);
+    }
   }
-
-  // 4. Timer stop event
-  writeFitMesg(encoder, {
-    mesgNum: Profile.MesgNum.EVENT,
-    timestamp: endFitTime,
-    event: 'timer',
-    eventType: 'stopAll',
-  });
-
-  // 5. Lap message
-  const lapMesg: Record<string, unknown> & { mesgNum: number } = {
-    mesgNum: Profile.MesgNum.LAP,
-    timestamp: endFitTime,
-    startTime: startFitTime,
-    totalElapsedTime: ride.durationSec,
-    totalTimerTime: ride.durationSec,
-    totalDistance: Number(ride.distanceM.toFixed(2)),
-    totalAscent: Math.round(ride.ascentM),
-    avgPower: Math.round(ride.avgPowerW),
-    maxPower: Math.round(ride.maxPowerW),
-    avgCadence: Math.round(ride.avgCadenceRpm),
-    avgSpeed: Number(ride.avgSpeedMps.toFixed(3)),
-    enhancedAvgSpeed: Number(ride.avgSpeedMps.toFixed(3)),
-    sport: 'cycling',
-    subSport: 'virtualActivity',
-  };
-  if (ride.avgHrBpm != null && ride.avgHrBpm > 0) {
-    lapMesg.avgHeartRate = Math.round(ride.avgHrBpm);
-  }
-  writeFitMesg(encoder, lapMesg);
 
   // 6. Session message
   const sessionMesg: Record<string, unknown> & { mesgNum: number } = {
@@ -285,7 +390,7 @@ export function encodeRideWithSdk(ride: Ride): Uint8Array {
     sport: 'cycling',
     subSport: 'virtualActivity',
     firstLapIndex: 0,
-    numLaps: 1,
+    numLaps: multiLap ? loopSegments.length : 1,
   };
   if (ride.avgHrBpm != null && ride.avgHrBpm > 0) {
     sessionMesg.avgHeartRate = Math.round(ride.avgHrBpm);
@@ -411,17 +516,25 @@ export function parseFitToRoute(bytes: Uint8Array, fallbackName = 'Imported FIT 
 
 /**
  * Exports a recorded Ride to GPX XML as a lightweight secondary format.
+ * Splits into separate `<trkseg>` tracks across GPS lap-wrap teleports on looped rides.
  */
 export function encodeRideToGpx(ride: Ride): string {
   const startMs = new Date(ride.startTime).getTime();
   const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const trkpts = ride.samples
-    .map((s) => {
-      const iso = new Date(startMs + Math.round(s.t * 1000)).toISOString();
-      const hrTag = s.hr != null ? `<gpxtpx:hr>${Math.round(s.hr)}</gpxtpx:hr>` : '';
-      return `      <trkpt lat="${s.lat.toFixed(6)}" lon="${s.lon.toFixed(6)}"><ele>${s.elevationM.toFixed(1)}</ele><time>${iso}</time><extensions><power>${Math.round(s.power)}</power><gpxtpx:TrackPointExtension>${hrTag}<gpxtpx:cad>${Math.round(s.cadence)}</gpxtpx:cad></gpxtpx:TrackPointExtension></extensions></trkpt>`;
-    })
+  const formatSample = (s: RideSample) => {
+    const iso = new Date(startMs + Math.round(s.t * 1000)).toISOString();
+    const hrTag = s.hr != null ? `<gpxtpx:hr>${Math.round(s.hr)}</gpxtpx:hr>` : '';
+    return `      <trkpt lat="${s.lat.toFixed(6)}" lon="${s.lon.toFixed(6)}"><ele>${s.elevationM.toFixed(1)}</ele><time>${iso}</time><extensions><power>${Math.round(s.power)}</power><gpxtpx:TrackPointExtension>${hrTag}<gpxtpx:cad>${Math.round(s.cadence)}</gpxtpx:cad></gpxtpx:TrackPointExtension></extensions></trkpt>`;
+  };
+  const segments =
+    ride.samples.length === 0
+      ? [[]]
+      : ride.loopRoute
+      ? splitGpsLapSegments(ride.samples)
+      : [ride.samples];
+  const trksegs = segments
+    .map((seg) => `    <trkseg>\n${seg.map(formatSample).join('\n')}\n    </trkseg>`)
     .join('\n');
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -433,9 +546,7 @@ export function encodeRideToGpx(ride: Ride): string {
   <trk>
     <name>${esc(ride.routeName)}</name>
     <type>Indoor Cycling</type>
-    <trkseg>
-${trkpts}
-    </trkseg>
+${trksegs}
   </trk>
 </gpx>`;
 }

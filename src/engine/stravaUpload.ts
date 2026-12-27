@@ -30,14 +30,19 @@ export interface IntervalsIcuUploadResult {
   message: string;
 }
 
+export const STRAVA_BROWSER_CORS_NOTE =
+  'Strava blocks direct browser requests to strava.com/oauth/token (CORS). Use server-side "Connect with Strava" (Vercel or local dev server with STRAVA_CLIENT_ID/STRAVA_CLIENT_SECRET) for automatic 6-hour token refresh, or paste a fresh personal access token / upload the .FIT manually on static hosts.';
+
 /**
  * Exchanges a locally stored Strava OAuth refresh token (clientId + clientSecret + refreshToken)
- * for a fresh 6-hour access token directly against Strava's token endpoint.
- * Preserves the previous refresh token if Strava doesn't rotate it.
+ * for a fresh 6-hour access token.
+ * Note: In standard browsers, Strava blocks cross-origin POSTs to https://www.strava.com/oauth/token
+ * via CORS. Prefer the server-side `/api/strava/*` OAuth flow whenever available; if a browser
+ * CORS/network TypeError occurs here, we surface a clear explanation without echoing any secrets.
  */
 export async function refreshStravaAccessToken(
   creds: StravaLocalOAuthCredentials,
-  deps?: { fetchImpl?: typeof fetch; nowSec?: () => number }
+  deps?: { fetchImpl?: typeof fetch; nowSec?: () => number; tokenEndpoint?: string }
 ): Promise<StravaLocalOAuthCredentials> {
   const clientId = creds.clientId.trim();
   const clientSecret = creds.clientSecret.trim();
@@ -47,6 +52,7 @@ export async function refreshStravaAccessToken(
   }
 
   const fetchImpl = deps?.fetchImpl ?? fetch;
+  const endpoint = deps?.tokenEndpoint ?? 'https://www.strava.com/oauth/token';
   const form = new URLSearchParams({
     client_id: clientId,
     client_secret: clientSecret,
@@ -54,11 +60,19 @@ export async function refreshStravaAccessToken(
     refresh_token: refreshToken,
   });
 
-  const resp = await fetchImpl('https://www.strava.com/oauth/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: form.toString(),
-  });
+  let resp: Response;
+  try {
+    resp = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    });
+  } catch (err) {
+    if (err instanceof TypeError || /failed to fetch|networkerror|load failed|cors/i.test(String(err))) {
+      throw new Error(STRAVA_BROWSER_CORS_NOTE);
+    }
+    throw new Error('Could not reach Strava token endpoint. Check your network connection or use server-side Connect with Strava.');
+  }
 
   let body: StravaTokenResponse = {};
   try {

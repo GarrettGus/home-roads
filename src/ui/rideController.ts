@@ -29,7 +29,11 @@ import { sampleRouteAtDistance } from '../engine/routeProcessor';
 import { interpolateGhostDistance } from '../engine/ghost';
 import { getHrZone, getPowerZone, suggestFtpFromTest } from '../engine/zones';
 import { LearnedResistanceMap } from '../engine/resistanceMap';
-import { computeBestDurationOutputsKj, computeTotalOutputKjFromSamples } from '../engine/analytics';
+import {
+  computeBestDurationOutputsKj,
+  computeRideAscentM,
+  computeTotalOutputKjFromSamples,
+} from '../engine/analytics';
 import {
   AudioCueTracker,
   DEFAULT_AUDIO_SETTINGS,
@@ -47,8 +51,8 @@ import {
 } from './format';
 import {
   buildLivePowerSparklineSvg,
-  buildPowerZoneBarHtml,
   LivePowerSparkPoint,
+  updatePowerZoneBarElement,
 } from './charts';
 
 /** Longest frame the ride clock integrates; longer gaps (a backgrounded tab) are dropped. */
@@ -129,6 +133,7 @@ export class RideController {
   private targetDurationSec: number | null = null;
   private hudOnlyMode = false;
   private currentLap = 1;
+  private firstLapDurationSec: number | null = null;
 
   private physicsState: PhysicsState = { speedMps: 0, distanceM: 0, paused: true };
   private rideStartIso = '';
@@ -364,12 +369,22 @@ export class RideController {
       this.settings.difficultyPct = 60;
     }
 
-    // Default Loop Route ON when a structured workout is longer than the route
+    // Default Loop Route ON when a structured workout is longer than the route;
+    // when resuming from a crash-recovery checkpoint, restore its saved loopRoute & timer.
     const autoLoop = shouldDefaultLoopRoute(this.route, this.workout, this.profile);
-    this.loopRoute = opts.loopRoute !== undefined ? opts.loopRoute : autoLoop;
+    this.loopRoute =
+      opts.loopRoute !== undefined
+        ? opts.loopRoute
+        : opts.resumeCheckpoint?.loopRoute !== undefined
+        ? opts.resumeCheckpoint.loopRoute
+        : autoLoop;
+    const rawTargetDuration =
+      opts.targetDurationSec !== undefined
+        ? opts.targetDurationSec
+        : opts.resumeCheckpoint?.targetDurationSec;
     this.targetDurationSec =
-      this.workout.steps.length === 0 && opts.targetDurationSec && opts.targetDurationSec > 0
-        ? Math.round(opts.targetDurationSec)
+      this.workout.steps.length === 0 && rawTargetDuration && rawTargetDuration > 0
+        ? Math.round(rawTargetDuration)
         : null;
     this.hudOnlyMode =
       opts.hudOnlyMode !== undefined ? opts.hudOnlyMode : Boolean(this.settings.hudOnlyMode);
@@ -384,12 +399,19 @@ export class RideController {
         paused: true,
       };
       this.totalOutputKj = computeTotalOutputKjFromSamples(this.samples);
+      this.firstLapDurationSec =
+        typeof opts.resumeCheckpoint.firstLapDurationSec === 'number'
+          ? opts.resumeCheckpoint.firstLapDurationSec
+          : this.route.lengthM > 0 && this.physicsState.distanceM >= this.route.lengthM
+          ? (this.samples.find((s) => s.distanceM >= this.route.lengthM)?.t ?? null)
+          : null;
     } else {
       this.rideStartIso = new Date().toISOString();
       this.elapsedActiveSec = 0;
       this.samples = [];
       this.physicsState = { speedMps: 0, distanceM: 0, paused: true };
       this.totalOutputKj = 0;
+      this.firstLapDurationSec = null;
     }
 
     this.currentLap = resolveRouteDistance(this.physicsState.distanceM, this.route.lengthM, this.loopRoute).lap;
@@ -620,7 +642,8 @@ export class RideController {
       this.ghostRide?.samples ?? [],
       this.elapsedActiveSec,
       this.ghost.handicapPct,
-      this.route.lengthM
+      this.route.lengthM,
+      this.loopRoute
     );
   }
 
@@ -707,6 +730,13 @@ export class RideController {
       const activePowerW = signalLost ? 0 : Math.max(0, tel.powerW);
       this.elapsedActiveSec += dt;
       this.totalOutputKj = (this.totalOutputKj || 0) + (activePowerW * dt) / 1000;
+      if (
+        this.firstLapDurationSec == null &&
+        this.route.lengthM > 0 &&
+        this.physicsState.distanceM >= this.route.lengthM
+      ) {
+        this.firstLapDurationSec = Math.max(1, Math.round(this.elapsedActiveSec));
+      }
       this.sampleAccumSec += dt;
 
       while (this.sampleAccumSec >= 1.0) {
@@ -796,6 +826,7 @@ export class RideController {
           stepRemainingSec: wkNow?.remainingSec ?? 0,
           targetRemainingSec,
           targetFinished,
+          isStructuredWorkout: this.workout.steps.length > 0,
         },
         this.audioSettings,
         this.audioEngine
@@ -854,11 +885,7 @@ export class RideController {
         ? Math.round(hrSamples.reduce((s, x) => s + (x.hr || 0), 0) / hrSamples.length)
         : null;
 
-    let ascentM = 0;
-    for (let i = 1; i < samples.length; i++) {
-      const de = samples[i].elevationM - samples[i - 1].elevationM;
-      if (de > 0) ascentM += de;
-    }
+    const ascentM = computeRideAscentM(samples, this.route.lengthM, this.loopRoute);
 
     const totalOutputKj = Number(this.totalOutputKj.toFixed(1));
     const bestDurationKj = computeBestDurationOutputsKj(samples);
@@ -886,6 +913,8 @@ export class RideController {
       powerZoneSeconds: this.powerZoneSeconds,
       totalOutputKj,
       ...(Object.keys(bestDurationKj).length > 0 ? { bestDurationKj } : {}),
+      ...(this.loopRoute ? { loopRoute: true } : {}),
+      ...(this.firstLapDurationSec != null ? { firstLapDurationSec: this.firstLapDurationSec } : {}),
     };
 
     // The learned table is a nice-to-have; never let it block saving the ride.
@@ -970,6 +999,9 @@ export class RideController {
       distanceM: this.physicsState.distanceM,
       samples: this.samples.slice(),
       savedAt: Date.now(),
+      targetDurationSec: this.targetDurationSec,
+      loopRoute: this.loopRoute,
+      firstLapDurationSec: this.firstLapDurationSec,
     };
   }
 
@@ -1073,7 +1105,58 @@ export class RideController {
     const isKid = this.profile.kidMode;
     const hasTimer = this.getTargetDurationSec() != null;
 
-    if (isKid) {
+    if (isKid && this.hudOnlyMode) {
+      this.hudEl.innerHTML = `
+        <div class="hud-only-shell">
+          <div class="hud-only-topbar">
+            <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+              <span class="badge badge-sky">📺 Kid Dashboard</span>
+              <strong style="font-size:16px;">${escapeHtml(this.route.name)}</strong>
+              <span class="badge badge-accent" id="hud-lap-badge" style="display:${this.currentLap > 1 ? 'inline-flex' : 'none'};">Lap ${this.currentLap}</span>
+            </div>
+            <div class="btn-row hud-controls-row">
+              <button class="btn btn-sm hud-touch-btn ${this.loopRoute ? 'btn-sage' : ''}" id="hud-loop-btn" aria-pressed="${this.loopRoute}">Loop: ${this.loopRoute ? 'ON' : 'OFF'}</button>
+              <button class="btn btn-sm hud-touch-btn btn-primary" id="hud-only-btn" title="Resume 3D world (H)">🌍 3D World</button>
+              <button class="btn btn-sm hud-touch-btn ${this.isFullscreenActive() ? 'btn-sage' : ''}" id="hud-fullscreen-btn" aria-pressed="${this.isFullscreenActive()}" title="Toggle Fullscreen (F)">${this.isFullscreenActive() ? '⛶ Exit Full' : '⛶ Fullscreen'}</button>
+              <button class="btn btn-sm hud-touch-btn" id="hud-pause-btn">${this.manualPause ? 'Resume' : 'Pause'}</button>
+              <button class="btn btn-danger kid-stop-btn" id="hud-finish-btn">■ STOP RIDE</button>
+            </div>
+          </div>
+
+          <div id="hud-banner-slot" style="display:flex;flex-direction:column;gap:8px;align-items:center;"></div>
+
+          <div class="hud-only-metrics-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));">
+            <div class="hud-only-tile">
+              <div class="hud-only-tile-lbl">Speed</div>
+              <div class="kid-hud-speed" id="hud-speed">0.0</div>
+              <div class="hud-only-tile-unit">${speedUnit(this.profile.units)}</div>
+            </div>
+            <div class="hud-only-tile">
+              <div class="hud-only-tile-lbl">Distance</div>
+              <div class="hud-only-tile-val" id="hud-dist" style="color:var(--sage);">0.00</div>
+              <div class="hud-only-tile-unit">${distUnit(this.profile.units)} ridden</div>
+            </div>
+            <div class="hud-only-tile">
+              <div class="hud-only-tile-lbl">Ride Time</div>
+              <div class="hud-only-tile-val" id="hud-time">00:00</div>
+              <div class="hud-only-tile-unit">Time</div>
+            </div>
+          </div>
+
+          <div class="hud-panel" style="padding:20px 24px;text-align:center;">
+            <div style="font-size:18px;font-weight:800;color:var(--sky);">🏁 Heading to: ${escapeHtml(this.route.finishLandmark || this.route.name)}</div>
+            <div class="progress-track" style="height:22px;margin-top:12px;">
+              <div class="progress-fill" id="hud-kid-progress" style="width:0%;background:linear-gradient(90deg,#38bdf8,#34a86e);"></div>
+            </div>
+            <div id="hud-ghost-status" style="font-size:14px;margin-top:10px;color:var(--text-muted);"></div>
+          </div>
+
+          <div class="hud-bottom" style="margin-top:auto;">
+            ${this.ble.simEnabled ? this.renderSimDockHtml() : ''}
+          </div>
+        </div>
+      `;
+    } else if (isKid) {
       this.hudEl.innerHTML = `
         <div class="hud-top">
           <div class="hud-panel" style="display:flex;align-items:center;gap:24px;">
@@ -1541,10 +1624,11 @@ export class RideController {
     const wk = this.getCurrentWorkoutStep();
     const wkTargetW = wk ? Math.round(this.profile.ftpW * wk.step.targetFtpPct) : null;
 
-    // 7-segment Power Zone Bar
+    // 7-segment Power Zone Bar (updated in place so CSS transitions glide smoothly)
     const pzSlot = this.hudEl.querySelector('#hud-pz-bar-slot');
     if (pzSlot) {
-      pzSlot.innerHTML = buildPowerZoneBarHtml(
+      updatePowerZoneBarElement(
+        pzSlot,
         tel.powerW,
         this.profile.ftpW,
         wkTargetW,
@@ -1631,7 +1715,8 @@ export class RideController {
       }
     }
 
-    // Structured workout ERG-like target bar
+    // Structured workout ERG-like target bar (updated in place within a step so
+    // `.target-actual-marker` CSS transition plays smoothly at 5 Hz)
     const wkSlot = this.hudEl.querySelector('#hud-workout-slot');
     if (wkSlot) {
       if (wk) {
@@ -1646,23 +1731,37 @@ export class RideController {
           tel.powerW < lowW ? '↑ Add power' : tel.powerW > highW ? '↓ Ease slightly' : '✓ On target';
         const arrowColor =
           tel.powerW < lowW ? 'var(--accent)' : tel.powerW > highW ? 'var(--sky)' : 'var(--sage)';
+        const stepKey = `${wk.stepIdx}:${this.workout.steps.length}:${wk.step.label}:${targetW}:${wk.step.cadenceTarget ?? ''}`;
 
-        wkSlot.innerHTML = `
-          <div class="hud-panel hud-workout-bar">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
-              <strong>${escapeHtml(wk.step.label)} (${wk.stepIdx + 1}/${this.workout.steps.length})</strong>
-              <span class="mono" style="color:${arrowColor};font-weight:700;">${arrow} · ${formatDuration(wk.remainingSec)}</span>
+        const existingBar = wkSlot.querySelector('.hud-workout-bar') as HTMLElement | null;
+        if (!existingBar || existingBar.getAttribute('data-wk-key') !== stepKey) {
+          wkSlot.innerHTML = `
+            <div class="hud-panel hud-workout-bar" data-wk-key="${escapeHtml(stepKey)}">
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+                <strong>${escapeHtml(wk.step.label)} (${wk.stepIdx + 1}/${this.workout.steps.length})</strong>
+                <span class="mono hud-wk-status" style="color:${arrowColor};font-weight:700;">${arrow} · ${formatDuration(wk.remainingSec)}</span>
+              </div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
+                Target: <strong class="mono" style="color:var(--text);">${targetW} W</strong> (${Math.round(wk.step.targetFtpPct * 100)}% FTP)${wk.step.cadenceTarget ? ` · Cadence ${wk.step.cadenceTarget} rpm` : ''}
+              </div>
+              <div class="target-meter">
+                <div class="target-zone-band" style="left:${bandLeft}%;width:${bandWidth}%;"></div>
+                <div class="target-actual-marker" style="left:${actualLeft}%;"></div>
+              </div>
             </div>
-            <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
-              Target: <strong class="mono" style="color:var(--text);">${targetW} W</strong> (${Math.round(wk.step.targetFtpPct * 100)}% FTP)${wk.step.cadenceTarget ? ` · Cadence ${wk.step.cadenceTarget} rpm` : ''}
-            </div>
-            <div class="target-meter">
-              <div class="target-zone-band" style="left:${bandLeft}%;width:${bandWidth}%;"></div>
-              <div class="target-actual-marker" style="left:${actualLeft}%;"></div>
-            </div>
-          </div>
-        `;
-      } else {
+          `;
+        } else {
+          const statusEl = existingBar.querySelector('.hud-wk-status') as HTMLElement | null;
+          if (statusEl) {
+            statusEl.textContent = `${arrow} · ${formatDuration(wk.remainingSec)}`;
+            statusEl.style.color = arrowColor;
+          }
+          const markerEl = existingBar.querySelector('.target-actual-marker') as HTMLElement | null;
+          if (markerEl) {
+            markerEl.style.left = `${actualLeft}%`;
+          }
+        }
+      } else if (wkSlot.innerHTML !== '') {
         wkSlot.innerHTML = '';
       }
     }

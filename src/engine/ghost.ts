@@ -1,31 +1,18 @@
 import { GhostConfig, Profile, RideSample, RideSummary } from '../types';
+import { getRouteCompletionTimeSec } from './analytics';
 
 /** Rides made by "Load sample week": 20 samples standing in for 30 minutes. */
 export function isDemoRide(ride: Pick<RideSummary, 'id'>): boolean {
   return ride.id.startsWith('demo-');
 }
 
-/**
- * Interpolates a ghost rider's distance smoothly between recorded 1 Hz samples
- * using each sample's timestamp `t`, scaled by `handicapPct`.
- */
-export function interpolateGhostDistance(
-  samples: RideSample[],
-  elapsedSec: number,
-  handicapPct: number,
-  routeLengthM: number
-): number {
-  const handicap = Math.max(0.3, Math.min(1.5, handicapPct / 100));
-  if (samples.length === 0) {
-    return Math.min(routeLengthM, Math.max(0, elapsedSec) * 7.15 * handicap);
-  }
-  const targetT = Math.max(0, elapsedSec * handicap);
+function sampleDistanceAtTime(samples: RideSample[], targetT: number): number {
   if (targetT <= samples[0].t) {
-    return Math.min(routeLengthM, samples[0].distanceM);
+    return samples[0].distanceM;
   }
   const last = samples[samples.length - 1];
   if (targetT >= last.t) {
-    return Math.min(routeLengthM, last.distanceM);
+    return last.distanceM;
   }
 
   // Binary search for the bracketing interval [lo, lo + 1]
@@ -40,8 +27,53 @@ export function interpolateGhostDistance(
   const s1 = samples[lo + 1];
   const dt = s1.t - s0.t;
   const frac = dt > 0 ? Math.max(0, Math.min(1, (targetT - s0.t) / dt)) : 0;
-  const dist = s0.distanceM + (s1.distanceM - s0.distanceM) * frac;
-  return Math.min(routeLengthM, dist);
+  return s0.distanceM + (s1.distanceM - s0.distanceM) * frac;
+}
+
+/**
+ * Interpolates a ghost rider's cumulative distance smoothly between recorded 1 Hz samples
+ * using each sample's timestamp `t`, scaled by `handicapPct`.
+ *
+ * When `loopRoute` is true, distance is not clamped to `routeLengthM` and a finished ghost
+ * seamlessly loops its replay so it keeps moving across Lap 2, 3, etc.
+ */
+export function interpolateGhostDistance(
+  samples: RideSample[],
+  elapsedSec: number,
+  handicapPct: number,
+  routeLengthM: number,
+  loopRoute = false
+): number {
+  const handicap = Math.max(0.3, Math.min(1.5, handicapPct / 100));
+  if (samples.length === 0) {
+    const dist = Math.max(0, elapsedSec) * 7.15 * handicap;
+    return loopRoute ? dist : Math.min(routeLengthM, dist);
+  }
+  const targetT = Math.max(0, elapsedSec * handicap);
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+
+  if (!loopRoute) {
+    return Math.min(routeLengthM, sampleDistanceAtTime(samples, targetT));
+  }
+
+  if (targetT <= last.t) {
+    return sampleDistanceAtTime(samples, targetT);
+  }
+
+  // Loop replay cleanly past the end of the recorded ghost ride
+  const spanT = last.t - first.t;
+  const spanDist = Math.max(0, last.distanceM - first.distanceM);
+  if (spanT > 0 && spanDist > 0) {
+    const extraT = targetT - last.t;
+    const extraCycles = Math.floor(extraT / spanT);
+    const cycleT = first.t + (extraT % spanT);
+    const distInCycle = sampleDistanceAtTime(samples, cycleT) - first.distanceM;
+    return last.distanceM + extraCycles * spanDist + distInCycle;
+  }
+
+  // Fallback for degenerate single-sample ghost recordings
+  return last.distanceM + (targetT - last.t) * 7.15;
 }
 
 /**
@@ -75,10 +107,16 @@ export function pickGhostRide(
   if (source === 'pr-ride') {
     const ownRides = onRoute.filter((r) => r.profileId === riderProfileId);
     const pool = ownRides.length > 0 ? ownRides : onRoute;
-    const minCompleteDist = routeLengthM && routeLengthM > 0 ? routeLengthM * 0.98 : 0;
-    const completed = minCompleteDist > 0 ? pool.filter((r) => r.distanceM >= minCompleteDist) : [];
+    const completed =
+      routeLengthM && routeLengthM > 0
+        ? pool
+            .map((r) => ({ ride: r, timeSec: getRouteCompletionTimeSec(r, routeLengthM) }))
+            .filter((x): x is { ride: RideSummary; timeSec: number } => x.timeSec !== null)
+        : [];
     if (completed.length > 0) {
-      return [...completed].sort((a, b) => a.durationSec - b.durationSec || b.avgPowerW - a.avgPowerW)[0];
+      return [...completed].sort(
+        (a, b) => a.timeSec - b.timeSec || b.ride.avgPowerW - a.ride.avgPowerW
+      )[0].ride;
     }
     // If no ride finished the full route yet, pick the fastest average speed (tie-break by output)
     return [...pool].sort((a, b) => b.avgSpeedMps - a.avgSpeedMps || b.avgPowerW * b.durationSec - a.avgPowerW * a.durationSec)[0];

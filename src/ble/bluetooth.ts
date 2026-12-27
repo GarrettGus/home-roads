@@ -200,6 +200,7 @@ export class BluetoothManager {
 
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private bridgeConnecting = false;
   private hrReconnectAttempt = 0;
   private hrReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
@@ -269,6 +270,27 @@ export class BluetoothManager {
 
   public get qzError(): string | null {
     return this.qzAdapter.lastError;
+  }
+
+  /**
+   * True when a real BLE bridge or QZ WebSocket connection is connected, connecting,
+   * or auto-reconnecting. Used to avoid tearing down real sensors with the simulator.
+   */
+  public hasActiveOrPendingRealBridge(): boolean {
+    if (this.bridgeConnecting || this.bridgeDevice !== null) return true;
+    const qz = this.qzAdapter.state;
+    if (qz === 'connected' || qz === 'connecting' || qz === 'reconnecting') return true;
+    if (this.telemetry.bridgeConnected && this.telemetry.bridgeSource !== 'simulator') return true;
+    if (this.telemetry.reconnecting && this.telemetry.bridgeSource !== 'simulator') return true;
+    return false;
+  }
+
+  /**
+   * True when launching a ride should auto-start the built-in desk simulator
+   * (no simulator running and no real BLE bridge or QZ connection active or in progress).
+   */
+  public shouldAutoStartSimulator(): boolean {
+    return !this.simEnabled && !this.telemetry.bridgeConnected && !this.hasActiveOrPendingRealBridge();
   }
 
   public subscribe(fn: TelemetryListener): () => void {
@@ -372,6 +394,11 @@ export class BluetoothManager {
       this.telemetry.bridgeFirmware = 'QZ WebSocket';
       this.telemetry.reconnecting = false;
       this.telemetry.stale = false;
+    } else if (state === 'connecting') {
+      if (this.telemetry.bridgeSource === 'qz-ws' || this.telemetry.bridgeSource === 'none') {
+        this.telemetry.bridgeConnected = false;
+        this.telemetry.reconnecting = false;
+      }
     } else if (state === 'reconnecting') {
       if (this.telemetry.bridgeSource === 'qz-ws' || this.telemetry.bridgeSource === 'none') {
         this.telemetry.bridgeConnected = false;
@@ -379,11 +406,13 @@ export class BluetoothManager {
         this.telemetry.powerW = 0;
         this.telemetry.cadenceRpm = 0;
       }
-    } else if (state === 'disconnected') {
-      if (this.telemetry.bridgeSource === 'qz-ws') {
+    } else if (state === 'error' || state === 'disconnected') {
+      if (this.telemetry.bridgeSource === 'qz-ws' || this.telemetry.bridgeSource === 'none') {
         this.telemetry.bridgeConnected = false;
-        this.telemetry.bridgeSource = 'none';
-        this.telemetry.bridgeFirmware = null;
+        if (this.telemetry.bridgeSource === 'qz-ws') {
+          this.telemetry.bridgeSource = 'none';
+          this.telemetry.bridgeFirmware = null;
+        }
         this.telemetry.reconnecting = false;
         this.telemetry.powerW = 0;
         this.telemetry.cadenceRpm = 0;
@@ -502,42 +531,47 @@ export class BluetoothManager {
   public async connectBridge(): Promise<string> {
     if (!BluetoothManager.isWebBluetoothSupported()) {
       throw new Error(
-        'Web Bluetooth is unavailable in this browser (use Chrome/Edge on Mac, QZ WebSocket, or the Capacitor iPad shell).'
+        'Web Bluetooth is unavailable in this browser (use Chrome/Edge on desktop, or on iPad/iOS use Bluefy or QZ WebSocket telemetry).'
       );
     }
     const bt = (navigator as unknown as { bluetooth: { requestDevice(opts: unknown): Promise<WebBluetoothDevice> } }).bluetooth;
 
-    const device = await bt.requestDevice({
-      filters: [
-        { services: [BLE_UUIDS.FTMS_SERVICE] },
-        { services: [BLE_UUIDS.CYCLING_POWER_SERVICE] },
-      ],
-      optionalServices: [
-        BLE_UUIDS.FTMS_SERVICE,
-        BLE_UUIDS.CYCLING_POWER_SERVICE,
-        BLE_UUIDS.CSC_SERVICE,
-        BLE_UUIDS.DEVICE_INFO_SERVICE,
-      ],
-    });
+    this.bridgeConnecting = true;
+    try {
+      const device = await bt.requestDevice({
+        filters: [
+          { services: [BLE_UUIDS.FTMS_SERVICE] },
+          { services: [BLE_UUIDS.CYCLING_POWER_SERVICE] },
+        ],
+        optionalServices: [
+          BLE_UUIDS.FTMS_SERVICE,
+          BLE_UUIDS.CYCLING_POWER_SERVICE,
+          BLE_UUIDS.CSC_SERVICE,
+          BLE_UUIDS.DEVICE_INFO_SERVICE,
+        ],
+      });
 
-    this.stopSimulator();
-    this.disconnectQzWebSocket();
-    this.disconnectBridge();
-    this.bridgeDevice = device;
-    this.reconnectAttempt = 0;
-    this.lastCrankRevs = null;
-    this.lastCrankEventTime = null;
-    device.addEventListener('gattserverdisconnected', () => {
-      if (this.bridgeDevice === device) this.handleBridgeDisconnect();
-    });
-    await this.attachBridgeGatt(device);
-    const label = device.name || 'Peloton ESP32 Bridge';
-    saveBleDeviceHints({
-      bridgeName: label,
-      bridgeId: device.id,
-      bridgePairedAt: new Date().toISOString(),
-    });
-    return label;
+      this.stopSimulator();
+      this.disconnectQzWebSocket();
+      this.disconnectBridge();
+      this.bridgeDevice = device;
+      this.reconnectAttempt = 0;
+      this.lastCrankRevs = null;
+      this.lastCrankEventTime = null;
+      device.addEventListener('gattserverdisconnected', () => {
+        if (this.bridgeDevice === device) this.handleBridgeDisconnect();
+      });
+      await this.attachBridgeGatt(device);
+      const label = device.name || 'Peloton ESP32 Bridge';
+      saveBleDeviceHints({
+        bridgeName: label,
+        bridgeId: device.id,
+        bridgePairedAt: new Date().toISOString(),
+      });
+      return label;
+    } finally {
+      this.bridgeConnecting = false;
+    }
   }
 
   private detachBridgeChar(): void {

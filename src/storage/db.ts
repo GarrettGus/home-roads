@@ -43,10 +43,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export const BACKUP_SCHEMA_VERSION = 'home-roads-backup-v1' as const;
+export const FAVORITE_ROUTES_STORAGE_KEY = 'home-roads-favorite-routes-v1';
 
 export interface HomeRoadsBackup {
   schema: typeof BACKUP_SCHEMA_VERSION;
   exportedAt: string;
+  /** True when API tokens/secrets were stripped from settings during export. */
+  credentialsRedacted?: boolean;
   profiles: Profile[];
   routes: Route[];
   rides: Ride[];
@@ -61,6 +64,126 @@ export interface BackupImportSummary {
   rides: number;
   workouts: number;
   resistanceSamples: number;
+}
+
+function cloneSettings(settings: AppSettings): AppSettings {
+  const copy: AppSettings = {
+    ...DEFAULT_SETTINGS,
+    ...settings,
+    favoriteRouteIds: Array.isArray(settings.favoriteRouteIds) ? [...settings.favoriteRouteIds] : [],
+    audioCues: {
+      ...DEFAULT_SETTINGS.audioCues!,
+      ...(settings.audioCues || {}),
+    },
+  };
+  if (settings.stravaLocalOAuth) {
+    copy.stravaLocalOAuth = { ...settings.stravaLocalOAuth };
+  }
+  if (settings.intervalsIcu) {
+    copy.intervalsIcu = { ...settings.intervalsIcu };
+  }
+  return copy;
+}
+
+/**
+ * Returns a deep copy of `settings` with sensitive API secrets stripped for safe backup export.
+ * Never mutates the caller's live settings object.
+ */
+export function sanitizeSettingsForBackup(settings: AppSettings): AppSettings {
+  const copy = cloneSettings(settings);
+  copy.stravaAccessToken = '';
+  delete copy.stravaLocalOAuth;
+  delete copy.intervalsIcu;
+  return copy;
+}
+
+/**
+ * Computes resulting settings when importing a backup in 'merge' or 'replace' mode.
+ * - 'merge' preserves existing preferences and credentials, unioning favorite routes and
+ *   filling in missing credentials/URLs only when not already configured locally.
+ * - 'replace' adopts incoming settings, while preserving existing local credentials if the
+ *   backup was exported with credentials redacted.
+ */
+export function mergeSettingsForImport(
+  existing: AppSettings,
+  incoming: AppSettings,
+  mode: 'merge' | 'replace',
+  credentialsRedacted?: boolean
+): AppSettings {
+  const cur = cloneSettings(existing);
+  const inc = cloneSettings(incoming);
+
+  if (mode === 'merge') {
+    const mergedFavs = [...new Set([...(cur.favoriteRouteIds || []), ...(inc.favoriteRouteIds || [])])];
+    const merged: AppSettings = {
+      ...cur,
+      favoriteRouteIds: mergedFavs,
+      qzWebSocketUrl: cur.qzWebSocketUrl || inc.qzWebSocketUrl || '',
+      stravaAccessToken: cur.stravaAccessToken || inc.stravaAccessToken || '',
+    };
+    if (!cur.stravaLocalOAuth && inc.stravaLocalOAuth) {
+      merged.stravaLocalOAuth = { ...inc.stravaLocalOAuth };
+    }
+    if (!cur.intervalsIcu && inc.intervalsIcu) {
+      merged.intervalsIcu = { ...inc.intervalsIcu };
+    }
+    return merged;
+  }
+
+  // Replace mode: adopt incoming settings, but do not wipe existing local API credentials
+  // when restoring a redacted backup.
+  if (credentialsRedacted) {
+    if (!inc.stravaAccessToken && cur.stravaAccessToken) {
+      inc.stravaAccessToken = cur.stravaAccessToken;
+    }
+    if (!inc.stravaLocalOAuth && cur.stravaLocalOAuth) {
+      inc.stravaLocalOAuth = { ...cur.stravaLocalOAuth };
+    }
+    if (!inc.intervalsIcu && cur.intervalsIcu) {
+      inc.intervalsIcu = { ...cur.intervalsIcu };
+    }
+  }
+  return inc;
+}
+
+/**
+ * Deduplicates resistance samples and retains at most the newest MAX_RESISTANCE_SAMPLES.
+ */
+export function dedupeAndCapResistanceSamples(samples: ResistanceSample[]): ResistanceSample[] {
+  const seen = new Set<string>();
+  const valid: ResistanceSample[] = [];
+  for (const s of samples) {
+    if (
+      !s ||
+      typeof s.powerW !== 'number' ||
+      typeof s.cadenceRpm !== 'number' ||
+      typeof s.resistancePct !== 'number'
+    ) {
+      continue;
+    }
+    const ts = typeof s.timestamp === 'number' && Number.isFinite(s.timestamp) ? s.timestamp : 0;
+    const key = `${ts}:${s.resistancePct}:${s.cadenceRpm}:${s.powerW}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    valid.push({ ...s, timestamp: ts });
+  }
+  valid.sort((a, b) => a.timestamp - b.timestamp);
+  return valid.slice(-MAX_RESISTANCE_SAMPLES);
+}
+
+/** Synchronizes the legacy localStorage favorite-routes cache with IndexedDB settings. */
+export function syncFavoriteRoutesLocalStorage(favoriteIds: string[] | undefined): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const list = Array.isArray(favoriteIds) ? favoriteIds : [];
+    if (list.length === 0) {
+      localStorage.removeItem(FAVORITE_ROUTES_STORAGE_KEY);
+    } else {
+      localStorage.setItem(FAVORITE_ROUTES_STORAGE_KEY, JSON.stringify(list));
+    }
+  } catch {
+    // localStorage is best-effort
+  }
 }
 
 /**
@@ -94,6 +217,9 @@ export function parseBackupPayload(input: string | unknown): HomeRoadsBackup {
   return {
     schema: BACKUP_SCHEMA_VERSION,
     exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : new Date().toISOString(),
+    ...(typeof obj.credentialsRedacted === 'boolean'
+      ? { credentialsRedacted: obj.credentialsRedacted }
+      : {}),
     profiles: obj.profiles as Profile[],
     routes: obj.routes as Route[],
     rides: obj.rides as Ride[],
@@ -163,6 +289,9 @@ export interface ActiveRideCheckpoint {
   distanceM: number;
   samples: Ride['samples'];
   savedAt: number;
+  targetDurationSec?: number | null;
+  loopRoute?: boolean;
+  firstLapDurationSec?: number | null;
 }
 
 /** What one running ride has stored so far. Every started or resumed ride needs its own. */
@@ -225,7 +354,14 @@ function isActiveRideCheckpoint(value: unknown): value is ActiveRideCheckpoint {
     typeof cp.elapsedSec === 'number' &&
     typeof cp.distanceM === 'number' &&
     Array.isArray(cp.samples) &&
-    typeof cp.savedAt === 'number'
+    typeof cp.savedAt === 'number' &&
+    (cp.targetDurationSec === undefined ||
+      cp.targetDurationSec === null ||
+      typeof cp.targetDurationSec === 'number') &&
+    (cp.loopRoute === undefined || typeof cp.loopRoute === 'boolean') &&
+    (cp.firstLapDurationSec === undefined ||
+      cp.firstLapDurationSec === null ||
+      typeof cp.firstLapDurationSec === 'number')
   );
 }
 
@@ -579,15 +715,6 @@ class LocalStore {
     await this.put(STORES.meta, { key: 'settings', value: settings });
   }
 
-  // Persisted PR cache per profile (stored in meta so DB_VERSION stays at 1)
-  async getProfilePrCache<T>(profileId: string): Promise<T | null> {
-    const rec = await this.getByKey<{ key: string; value: T }>(STORES.meta, `prs:${profileId}`);
-    return rec?.value ?? null;
-  }
-  async saveProfilePrCache<T>(profileId: string, value: T): Promise<void> {
-    await this.put(STORES.meta, { key: `prs:${profileId}`, value });
-  }
-
   // Crash/reload recovery checkpoint (per spec: restore ride state after a reload).
   // Stored in IndexedDB so multi-hour 1 Hz sample arrays are not bound by localStorage quota.
   // Saves of one session must not overlap. Everything is one transaction: a crash or a
@@ -739,8 +866,11 @@ class LocalStore {
    * Exports all user IndexedDB data (profiles, routes, full ride recordings, workouts,
    * learned resistance samples, and settings) into a portable JSON backup object.
    * Large world bakes are omitted because they regenerate automatically from routes.
+   * Sensitive API credentials (Strava tokens/secrets, Intervals.icu API key) are stripped
+   * by default unless `options.includeCredentials` is explicitly true.
    */
-  async exportBackup(): Promise<HomeRoadsBackup> {
+  async exportBackup(options?: { includeCredentials?: boolean }): Promise<HomeRoadsBackup> {
+    const includeCredentials = Boolean(options?.includeCredentials);
     const [profiles, routes, rides, workouts, resistanceSamples, settings] = await Promise.all([
       this.getAll<Profile>(STORES.profiles),
       this.getAll<Route>(STORES.routes),
@@ -749,27 +879,47 @@ class LocalStore {
       this.getAll<ResistanceSample>(STORES.resistance),
       this.getSettings(),
     ]);
+    const exportedSettings = includeCredentials
+      ? cloneSettings(settings)
+      : sanitizeSettingsForBackup(settings);
     return {
       schema: BACKUP_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
+      credentialsRedacted: !includeCredentials,
       profiles,
       routes,
       rides,
       workouts,
       resistanceSamples,
-      settings,
+      settings: exportedSettings,
     };
   }
 
   /**
-   * Restores a JSON backup into IndexedDB in either 'merge' (upsert alongside existing data)
-   * or 'replace' (wipe user stores before restoring) mode.
+   * Restores a JSON backup into IndexedDB in either 'merge' (upsert alongside existing data,
+   * preserving existing preferences/credentials and deduplicating/capping resistance samples)
+   * or 'replace' (wipe user stores before restoring and synchronize favorite routes cache).
    */
   async importBackup(
     input: string | HomeRoadsBackup,
     mode: 'merge' | 'replace' = 'merge'
   ): Promise<BackupImportSummary> {
     const backup = parseBackupPayload(input);
+    const [existingSettings, existingResistance] = await Promise.all([
+      this.getSettings(),
+      mode === 'merge' ? this.getResistanceSamples() : Promise.resolve<ResistanceSample[]>([]),
+    ]);
+    const nextSettings = mergeSettingsForImport(
+      existingSettings,
+      backup.settings,
+      mode,
+      backup.credentialsRedacted
+    );
+    const nextResistance = dedupeAndCapResistanceSamples(
+      mode === 'merge'
+        ? [...existingResistance, ...backup.resistanceSamples]
+        : backup.resistanceSamples
+    );
     const db = await this.open();
 
     await new Promise<void>((resolve, reject) => {
@@ -794,9 +944,11 @@ class LocalStore {
         routesStore.clear();
         ridesStore.clear();
         workoutsStore.clear();
-        resStore.clear();
         metaStore.delete(IDBKeyRange.bound(RIDE_SUMMARY_PREFIX, `${RIDE_SUMMARY_PREFIX}\uffff`));
+        metaStore.delete(IDBKeyRange.bound('prs:', 'prs:\uffff'));
       }
+      // Replace resistance store with deduplicated, MAX_RESISTANCE_SAMPLES-capped list in both modes
+      resStore.clear();
 
       for (const p of backup.profiles) {
         if (p && typeof p.id === 'string') profilesStore.put(p);
@@ -814,16 +966,18 @@ class LocalStore {
       for (const w of backup.workouts) {
         if (w && typeof w.id === 'string' && Array.isArray(w.steps)) workoutsStore.put(w);
       }
-      const cappedRes = backup.resistanceSamples.slice(-MAX_RESISTANCE_SAMPLES);
-      for (const s of cappedRes) {
-        if (s && typeof s.powerW === 'number') resStore.add(s);
+      for (const s of nextResistance) {
+        resStore.add(s);
       }
-      metaStore.put({ key: 'settings', value: backup.settings });
+      metaStore.put({ key: 'settings', value: nextSettings });
 
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error ?? new Error('Backup import aborted'));
     });
+
+    // Keep legacy localStorage favorite routes aligned so 'replace' clears stale favorites
+    syncFavoriteRoutesLocalStorage(nextSettings.favoriteRouteIds);
 
     // Ensure built-in presets and default profiles remain consistent if backup omitted them.
     await this.init();
@@ -833,7 +987,7 @@ class LocalStore {
       routes: backup.routes.length,
       rides: backup.rides.length,
       workouts: backup.workouts.length,
-      resistanceSamples: Math.min(backup.resistanceSamples.length, MAX_RESISTANCE_SAMPLES),
+      resistanceSamples: nextResistance.length,
     };
   }
 }

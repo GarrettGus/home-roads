@@ -6,6 +6,67 @@ import { localDayKey } from '../data/presets';
 export const STANDARD_PR_DURATIONS_MIN = [10, 15, 20, 30, 45, 60] as const;
 export type StandardPrMinutes = (typeof STANDARD_PR_DURATIONS_MIN)[number];
 
+/**
+ * 1-second tolerance for standard duration PR buckets so a 10:00 or 20:00 ride stopped
+ * a fraction of a second before the final 1 Hz tick (599 or 1199 samples) still qualifies.
+ */
+export const DURATION_PR_TOLERANCE_SEC = 1;
+
+/**
+ * Computes total elevation gain (ascent in meters) from recorded samples,
+ * skipping artificial elevation jumps when a looped point-to-point route wraps
+ * from finish back to start.
+ */
+export function computeRideAscentM(
+  samples: Pick<RideSample, 'elevationM' | 'distanceM'>[],
+  routeLengthM = 0,
+  loopRoute = false
+): number {
+  let ascentM = 0;
+  for (let i = 1; i < samples.length; i++) {
+    if (loopRoute && routeLengthM > 0) {
+      const prevLap = Math.floor(Math.max(0, samples[i - 1].distanceM) / routeLengthM);
+      const currLap = Math.floor(Math.max(0, samples[i].distanceM) / routeLengthM);
+      if (currLap > prevLap) continue;
+    }
+    const de = samples[i].elevationM - samples[i - 1].elevationM;
+    if (de > 0) ascentM += de;
+  }
+  return ascentM;
+}
+
+/**
+ * Returns the valid single-lap route completion time (seconds) for Route Time PRs,
+ * or null if the ride did not complete a valid single lap.
+ *
+ * Multi-lap looped rides either credit their recorded `firstLapDurationSec` split
+ * or are excluded so a 45-minute, 3-lap workout never overwrites a single-lap PR.
+ */
+export function getRouteCompletionTimeSec(
+  ride: Pick<RideTotals, 'distanceM' | 'durationSec' | 'loopRoute' | 'firstLapDurationSec'>,
+  routeLen: number
+): number | null {
+  if (routeLen <= 0 || ride.durationSec < 10) return null;
+
+  if (
+    typeof ride.firstLapDurationSec === 'number' &&
+    Number.isFinite(ride.firstLapDurationSec) &&
+    ride.firstLapDurationSec >= 10
+  ) {
+    return Math.round(ride.firstLapDurationSec);
+  }
+
+  // Multi-lap rides without an explicit first-lap split must not claim a single-lap Route Time PR.
+  const isMultiLap =
+    ride.distanceM > routeLen * 1.15 || (Boolean(ride.loopRoute) && ride.distanceM > routeLen * 1.05);
+  if (isMultiLap) return null;
+
+  if (ride.distanceM >= routeLen * 0.98) {
+    return ride.durationSec;
+  }
+  return null;
+}
+
 export interface RideAnalytics {
   totalOutputKj: number;
   caloriesKcal: number;
@@ -183,6 +244,8 @@ export function computeRideAnalytics(ride: Ride, ftpW: number): RideAnalytics {
 /**
  * Computes the best rolling output (kJ) over each Peloton standard duration
  * (10, 15, 20, 30, 45, 60 minutes) from 1 Hz samples using O(N) prefix sums.
+ * Allows up to DURATION_PR_TOLERANCE_SEC (1s) tolerance for boundary sample counts
+ * (e.g. 599 samples on a 10:00 ride).
  */
 export function computeBestDurationOutputsKj(
   samples: Pick<RideSample, 'power'>[]
@@ -198,11 +261,15 @@ export function computeBestDurationOutputsKj(
 
   for (const mins of STANDARD_PR_DURATIONS_MIN) {
     const win = mins * 60;
-    if (n < win) continue;
+    if (n < win - DURATION_PR_TOLERANCE_SEC) continue;
     let bestJ = 0;
-    for (let i = win; i <= n; i++) {
-      const windowJ = prefix[i] - prefix[i - win];
-      if (windowJ > bestJ) bestJ = windowJ;
+    if (n < win) {
+      bestJ = prefix[n];
+    } else {
+      for (let i = win; i <= n; i++) {
+        const windowJ = prefix[i] - prefix[i - win];
+        if (windowJ > bestJ) bestJ = windowJ;
+      }
     }
     if (bestJ > 0) {
       out[mins] = Number((bestJ / 1000).toFixed(1));
@@ -225,16 +292,18 @@ export function getRideDurationOutputsKj(
   if (ride.bestDurationKj && Object.keys(ride.bestDurationKj).length > 0) {
     return ride.bestDurationKj;
   }
-  if (ride.samples && ride.samples.length >= 600) {
+  const minSamples = STANDARD_PR_DURATIONS_MIN[0] * 60 - DURATION_PR_TOLERANCE_SEC;
+  if (ride.samples && ride.samples.length >= minSamples) {
     return computeBestDurationOutputsKj(ride.samples);
   }
-  // Legacy summary fallback: estimate only for buckets <= ride duration using avgPower
+  // Legacy summary fallback: estimate only for buckets <= ride duration (within 1s tolerance) using avgPower
   const out: Record<number, number> = {};
   if (ride.avgPowerW <= 0) return out;
   for (const mins of STANDARD_PR_DURATIONS_MIN) {
     const sec = mins * 60;
-    if (ride.durationSec >= sec) {
-      out[mins] = Number(((ride.avgPowerW * sec) / 1000).toFixed(1));
+    if (ride.durationSec >= sec - DURATION_PR_TOLERANCE_SEC) {
+      const effectiveSec = Math.min(ride.durationSec, sec);
+      out[mins] = Number(((ride.avgPowerW * effectiveSec) / 1000).toFixed(1));
     }
   }
   return out;
@@ -259,26 +328,26 @@ export function computeProfilePrs(
   for (const r of realRides) {
     const outputKj = getRideOutputKj(r);
     const routeLen = routeLenMap.get(r.routeId) ?? 0;
-    const completedRoute = routeLen > 0 && r.distanceM >= routeLen * 0.98 && r.durationSec >= 10;
+    const lapTimeSec = getRouteCompletionTimeSec(r, routeLen);
 
     const existing = routePrs[r.routeId];
     if (!existing) {
       routePrs[r.routeId] = {
         routeId: r.routeId,
         routeName: r.routeName,
-        bestTimeSec: completedRoute ? r.durationSec : null,
-        bestTimeRideId: completedRoute ? r.id : null,
-        bestTimeDate: completedRoute ? r.startTime : null,
+        bestTimeSec: lapTimeSec,
+        bestTimeRideId: lapTimeSec !== null ? r.id : null,
+        bestTimeDate: lapTimeSec !== null ? r.startTime : null,
         bestOutputKj: outputKj,
         bestOutputRideId: r.id,
         bestOutputDate: r.startTime,
       };
     } else {
       if (
-        completedRoute &&
-        (existing.bestTimeSec === null || r.durationSec < existing.bestTimeSec)
+        lapTimeSec !== null &&
+        (existing.bestTimeSec === null || lapTimeSec < existing.bestTimeSec)
       ) {
-        existing.bestTimeSec = r.durationSec;
+        existing.bestTimeSec = lapTimeSec;
         existing.bestTimeRideId = r.id;
         existing.bestTimeDate = r.startTime;
       }
@@ -325,12 +394,12 @@ export function detectNewRidePrs(
 
   const achievements: NewPrAchievement[] = [];
   const routeLen = routes.find((r) => r.id === newRide.routeId)?.lengthM ?? 0;
-  const completedRoute = routeLen > 0 && newRide.distanceM >= routeLen * 0.98 && newRide.durationSec >= 10;
+  const newLapTimeSec = getRouteCompletionTimeSec(newRide, routeLen);
   const newOutputKj = getRideOutputKj(newRide);
   const prevRoutePr = priorPrs.routePrs[newRide.routeId];
 
   // Route Best Time PR
-  if (completedRoute) {
+  if (newLapTimeSec !== null) {
     if (!prevRoutePr || prevRoutePr.bestTimeSec === null) {
       achievements.push({
         kind: 'route-time',
@@ -338,8 +407,8 @@ export function detectNewRidePrs(
         title: 'Route Time PR',
         detail: `First completed time on ${newRide.routeName}`,
       });
-    } else if (newRide.durationSec < prevRoutePr.bestTimeSec) {
-      const savedSec = prevRoutePr.bestTimeSec - newRide.durationSec;
+    } else if (newLapTimeSec < prevRoutePr.bestTimeSec) {
+      const savedSec = prevRoutePr.bestTimeSec - newLapTimeSec;
       achievements.push({
         kind: 'route-time',
         routeId: newRide.routeId,

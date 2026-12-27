@@ -16,7 +16,22 @@ export interface QzSocketLike {
   close(code?: number, reason?: string): void;
 }
 
-const DEFAULT_RECONNECT_DELAYS_MS = [1500, 3000, 6000, 10000];
+const DEFAULT_RECONNECT_DELAYS_MS = [1500, 3000, 6000, 10000, 15000];
+export const DEFAULT_MAX_RECONNECT_ATTEMPTS = 5;
+
+/**
+ * Returns a Mixed Content warning when the app is served over HTTPS and the user
+ * enters an insecure ws:// WebSocket URL (browsers block ws:// from https:// pages).
+ */
+export function getQzMixedContentWarning(
+  wsUrl: string,
+  pageProtocol = typeof location !== 'undefined' ? location.protocol : ''
+): string | null {
+  if (pageProtocol !== 'https:') return null;
+  const trimmed = wsUrl.trim().toLowerCase();
+  if (!trimmed.startsWith('ws://')) return null;
+  return 'Mixed Content: this page is on HTTPS, so browsers block ws:// connections (e.g. ws://192.168.x.x:7681). Run Home Roads over local HTTP on your LAN, or put QZ behind a TLS wss:// reverse proxy.';
+}
 
 /**
  * Validates and normalizes a WebSocket URL (must use ws:// or wss://).
@@ -182,10 +197,11 @@ export interface QzAdapterCallbacks {
   onStateChange: (state: QzConnectionState, error?: string | null) => void;
   wsFactory?: (url: string) => QzSocketLike;
   reconnectDelaysMs?: number[];
+  maxReconnectAttempts?: number;
 }
 
 /**
- * WebSocket / QDomyos-Zwift (QZ) telemetry adapter with exponential-backoff auto-reconnect.
+ * WebSocket / QDomyos-Zwift (QZ) telemetry adapter with capped exponential-backoff auto-reconnect.
  * Allows iPad / iOS Safari users without Web Bluetooth (or riders running QZ) to stream live
  * watts, cadence, resistance, and HR into Home Roads.
  */
@@ -199,10 +215,15 @@ export class QzWebSocketAdapter {
   private _lastError: string | null = null;
   private cb: QzAdapterCallbacks;
   private delays: number[];
+  private maxReconnectAttempts: number;
 
   constructor(callbacks: QzAdapterCallbacks) {
     this.cb = callbacks;
     this.delays = callbacks.reconnectDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS;
+    this.maxReconnectAttempts = Math.max(
+      0,
+      callbacks.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS
+    );
   }
 
   public get state(): QzConnectionState {
@@ -290,9 +311,7 @@ export class QzWebSocketAdapter {
 
     sock.onmessage = (ev: MessageEvent) => {
       if (this.socket !== sock) return;
-      const data = typeof ev.data === 'string' ? ev.data : '';
-      const pkt = parseQzTelemetryFrame(data);
-      if (pkt) this.cb.onTelemetry(pkt);
+      this.handleRawMessage(ev.data, sock);
     };
 
     sock.onerror = () => {
@@ -307,15 +326,75 @@ export class QzWebSocketAdapter {
         this.setState('disconnected', null);
         return;
       }
-      this.setState('reconnecting', this._lastError || 'Connection closed — reconnecting…');
       this.scheduleReconnect();
     };
   }
 
+  private handleRawMessage(rawData: unknown, sock: QzSocketLike): void {
+    const dispatchText = (text: string) => {
+      if (this.socket !== sock) return;
+      const pkt = parseQzTelemetryFrame(text);
+      if (pkt) this.cb.onTelemetry(pkt);
+    };
+
+    if (typeof rawData === 'string') {
+      dispatchText(rawData);
+      return;
+    }
+
+    if (rawData instanceof ArrayBuffer || ArrayBuffer.isView(rawData)) {
+      try {
+        const bytes =
+          rawData instanceof ArrayBuffer
+            ? new Uint8Array(rawData)
+            : new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        dispatchText(decoded);
+      } catch {
+        // Ignore malformed binary frames
+      }
+      return;
+    }
+
+    if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
+      const readBlob =
+        typeof rawData.text === 'function'
+          ? rawData.text()
+          : typeof rawData.arrayBuffer === 'function'
+          ? rawData.arrayBuffer().then((buf) => new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(buf)))
+          : Promise.resolve('');
+      void readBlob
+        .then((text) => dispatchText(text))
+        .catch(() => {
+          // Ignore malformed or unreadable Blob frames
+        });
+      return;
+    }
+
+    if (rawData && typeof rawData === 'object' && !Array.isArray(rawData)) {
+      const pkt = parseQzTelemetryFrame(rawData as Record<string, unknown>);
+      if (pkt) this.cb.onTelemetry(pkt);
+    }
+  }
+
   private scheduleReconnect(): void {
     if (!this.wantConnected) return;
+    if (this.reconnectAttempt >= this.maxReconnectAttempts) {
+      this.wantConnected = false;
+      this.clearReconnectTimer();
+      const baseErr = this._lastError ? `${this._lastError} ` : '';
+      this.setState(
+        'error',
+        `${baseErr}Stopped after ${this.maxReconnectAttempts} ${this.maxReconnectAttempts === 1 ? 'retry' : 'retries'}. Check the host/port and click Connect to try again.`
+      );
+      return;
+    }
     const delay = this.delays[Math.min(this.reconnectAttempt, this.delays.length - 1)];
     this.reconnectAttempt++;
+    this.setState(
+      'reconnecting',
+      `${this._lastError || 'Connection closed'} (retry ${this.reconnectAttempt}/${this.maxReconnectAttempts}…)`
+    );
     this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
