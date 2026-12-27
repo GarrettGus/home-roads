@@ -1,5 +1,6 @@
-import { CDA_PRESET_VALUES, Profile } from '../types';
+import { CDA_PRESET_VALUES, Profile, Route, Workout, WorkoutStep } from '../types';
 import type { LearnedResistanceLookup } from './resistanceMap';
+import { getPowerZone } from './zones';
 
 export const GRAVITY = 9.80665; // m/s^2
 export const AIR_DENSITY_SEA_LEVEL = 1.225; // kg/m^3
@@ -250,4 +251,106 @@ export function computeGradeCue(
     targetMaxW,
     learnedAdvice,
   };
+}
+
+/**
+ * Workout-mode cue card: replaces the ~16 mph terrain cue whenever a structured
+ * workout step is active, passing the workout step's target watts into the
+ * learned Peloton resistance table so shift advice matches the workout target.
+ */
+export function computeWorkoutCue(
+  step: WorkoutStep,
+  currentPowerW: number,
+  ftpW: number,
+  cadenceRpm: number,
+  lookup: LearnedResistanceLookup | null
+): GradeCue & { targetW: number; targetZone: number; targetZoneName: string; targetZoneColor: string } {
+  const targetW = Math.max(10, Math.round(Math.max(50, ftpW) * step.targetFtpPct));
+  const targetMinW = Math.max(0, Math.round(targetW * 0.92));
+  const targetMaxW = Math.max(targetMinW + 5, Math.round(targetW * 1.08));
+  const zone = getPowerZone(targetW, ftpW);
+
+  let action: GradeCue['action'] = 'hold';
+  let headline = `${step.label} · Hold Z${zone.zone}`;
+  if (currentPowerW < targetMinW) {
+    action = 'add';
+    headline = `${step.label} · Add power to Z${zone.zone}`;
+  } else if (currentPowerW > targetMaxW) {
+    action = 'ease';
+    headline = `${step.label} · Ease slightly to Z${zone.zone}`;
+  }
+
+  const refCadence =
+    step.cadenceTarget && step.cadenceTarget > 30
+      ? Math.round(step.cadenceTarget / 5) * 5
+      : cadenceRpm > 40
+      ? Math.round(cadenceRpm / 5) * 5
+      : 85;
+
+  let learnedAdvice: string | null = null;
+  if (lookup) {
+    const est = lookup(targetW, refCadence);
+    if (est) {
+      learnedAdvice = `About ${Math.round(est.resistancePct)}% at ${refCadence} rpm gives ~${Math.round(est.estimatedPowerW)} W`;
+    }
+  }
+
+  return {
+    action,
+    headline,
+    targetMinW,
+    targetMaxW,
+    learnedAdvice,
+    targetW,
+    targetZone: zone.zone,
+    targetZoneName: zone.name,
+    targetZoneColor: zone.color,
+  };
+}
+
+/**
+ * Maps cumulative ridden distance to route position distance, lap count, and
+ * finish state. When `loopRoute` is enabled, distance wraps seamlessly across
+ * laps so structured workouts or endless free rides never auto-terminate early.
+ */
+export function resolveRouteDistance(
+  totalDistanceM: number,
+  routeLengthM: number,
+  loopRoute: boolean
+): { routeDistM: number; lap: number; finished: boolean } {
+  const safeDist = Math.max(0, totalDistanceM);
+  if (routeLengthM <= 0) {
+    return { routeDistM: 0, lap: 1, finished: false };
+  }
+  if (!loopRoute) {
+    const finished = safeDist >= routeLengthM;
+    return {
+      routeDistM: Math.min(safeDist, routeLengthM),
+      lap: 1,
+      finished,
+    };
+  }
+  const lap = Math.floor(safeDist / routeLengthM) + 1;
+  const routeDistM = safeDist % routeLengthM;
+  return { routeDistM, lap, finished: false };
+}
+
+/**
+ * Estimates whether a structured workout is longer than the selected route so
+ * Loop Route defaults ON automatically when the workout would outlast one lap.
+ */
+export function shouldDefaultLoopRoute(
+  route: Pick<Route, 'lengthM'>,
+  workout: Pick<Workout, 'steps'>,
+  profile: Profile
+): boolean {
+  if (!workout.steps || workout.steps.length === 0 || route.lengthM <= 0) return false;
+  const params = physicsParamsFromProfile(profile, 100);
+  let estimatedDistM = 0;
+  for (const step of workout.steps) {
+    const stepW = Math.max(40, profile.ftpW * step.targetFtpPct);
+    const vMps = steadySpeedMps(stepW, 0, params);
+    estimatedDistM += vMps * step.durationSec;
+  }
+  return estimatedDistM > route.lengthM;
 }

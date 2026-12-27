@@ -50,6 +50,8 @@ export function interpolateGhostDistance(
  * another route has distances that mean nothing here. `rides` is newest first.
  *
  * - last-ride: this rider's latest ride on the route, else anyone's.
+ * - pr-ride: this rider's fastest completed ride on the route (else highest speed
+ *   on the route), falling back to anyone's if the rider has none on this route.
  * - dad-handicap: the latest ride on the route by an adult (non-kid) profile,
  *   preferring someone other than the current rider.
  */
@@ -58,13 +60,29 @@ export function pickGhostRide(
   profiles: Profile[],
   routeId: string,
   riderProfileId: string,
-  source: GhostConfig['source']
+  source: GhostConfig['source'],
+  routeLengthM?: number
 ): RideSummary | null {
   const onRoute = rides.filter((r) => r.routeId === routeId && !isDemoRide(r) && r.sampleCount > 0);
+  if (onRoute.length === 0) return null;
+
   if (source === 'dad-handicap') {
     const adultIds = new Set(profiles.filter((p) => !p.kidMode).map((p) => p.id));
     const adultRides = onRoute.filter((r) => adultIds.has(r.profileId));
     return adultRides.find((r) => r.profileId !== riderProfileId) ?? adultRides[0] ?? null;
   }
+
+  if (source === 'pr-ride') {
+    const ownRides = onRoute.filter((r) => r.profileId === riderProfileId);
+    const pool = ownRides.length > 0 ? ownRides : onRoute;
+    const minCompleteDist = routeLengthM && routeLengthM > 0 ? routeLengthM * 0.98 : 0;
+    const completed = minCompleteDist > 0 ? pool.filter((r) => r.distanceM >= minCompleteDist) : [];
+    if (completed.length > 0) {
+      return [...completed].sort((a, b) => a.durationSec - b.durationSec || b.avgPowerW - a.avgPowerW)[0];
+    }
+    // If no ride finished the full route yet, pick the fastest average speed (tie-break by output)
+    return [...pool].sort((a, b) => b.avgSpeedMps - a.avgSpeedMps || b.avgPowerW * b.durationSec - a.avgPowerW * a.durationSec)[0];
+  }
+
   return onRoute.find((r) => r.profileId === riderProfileId) ?? onRoute[0] ?? null;
 }

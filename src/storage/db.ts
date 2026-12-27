@@ -27,11 +27,81 @@ export const DEFAULT_SETTINGS: AppSettings = {
   activeProfileId: 'garrett',
   garminStravaAutoSync: true,
   stravaAccessToken: '',
+  qzWebSocketUrl: '',
+  favoriteRouteIds: [],
   weather: 'clear',
   timeOfDay: 'golden',
   cameraMode: 'chase',
   difficultyPct: 100,
+  hudOnlyMode: false,
+  audioCues: {
+    muted: false,
+    volume: 0.65,
+    voiceEnabled: true,
+    outOfZoneNudge: false,
+  },
 };
+
+export const BACKUP_SCHEMA_VERSION = 'home-roads-backup-v1' as const;
+
+export interface HomeRoadsBackup {
+  schema: typeof BACKUP_SCHEMA_VERSION;
+  exportedAt: string;
+  profiles: Profile[];
+  routes: Route[];
+  rides: Ride[];
+  workouts: Workout[];
+  resistanceSamples: ResistanceSample[];
+  settings: AppSettings;
+}
+
+export interface BackupImportSummary {
+  profiles: number;
+  routes: number;
+  rides: number;
+  workouts: number;
+  resistanceSamples: number;
+}
+
+/**
+ * Validates and parses a JSON backup string or object created by localStore.exportBackup().
+ */
+export function parseBackupPayload(input: string | unknown): HomeRoadsBackup {
+  const raw: unknown = typeof input === 'string' ? JSON.parse(input) : input;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Backup file must be a JSON object.');
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.schema !== BACKUP_SCHEMA_VERSION) {
+    throw new Error(`Unsupported backup schema "${String(obj.schema ?? 'unknown')}". Expected "${BACKUP_SCHEMA_VERSION}".`);
+  }
+  if (!Array.isArray(obj.profiles) || !Array.isArray(obj.routes) || !Array.isArray(obj.rides) || !Array.isArray(obj.workouts)) {
+    throw new Error('Backup file is missing required profiles, routes, rides, or workouts arrays.');
+  }
+  const resistanceSamples = Array.isArray(obj.resistanceSamples) ? (obj.resistanceSamples as ResistanceSample[]) : [];
+  const settings =
+    obj.settings && typeof obj.settings === 'object'
+      ? {
+          ...DEFAULT_SETTINGS,
+          ...(obj.settings as Partial<AppSettings>),
+          audioCues: {
+            ...DEFAULT_SETTINGS.audioCues!,
+            ...((obj.settings as Partial<AppSettings>).audioCues || {}),
+          },
+        }
+      : { ...DEFAULT_SETTINGS };
+
+  return {
+    schema: BACKUP_SCHEMA_VERSION,
+    exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : new Date().toISOString(),
+    profiles: obj.profiles as Profile[],
+    routes: obj.routes as Route[],
+    rides: obj.rides as Ride[],
+    workouts: obj.workouts as Workout[],
+    resistanceSamples,
+    settings,
+  };
+}
 
 /** Each ride stores at most 600, so this keeps roughly the last 8 rides: plenty for the table, quick to load at start. */
 export const MAX_RESISTANCE_SAMPLES = 5000;
@@ -495,10 +565,27 @@ class LocalStore {
   // Settings
   async getSettings(): Promise<AppSettings> {
     const rec = await this.getByKey<{ key: string; value: AppSettings }>(STORES.meta, 'settings');
-    return { ...DEFAULT_SETTINGS, ...(rec?.value || {}) };
+    const stored = rec?.value;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...(stored || {}),
+      audioCues: {
+        ...DEFAULT_SETTINGS.audioCues!,
+        ...(stored?.audioCues || {}),
+      },
+    };
   }
   async saveSettings(settings: AppSettings): Promise<void> {
     await this.put(STORES.meta, { key: 'settings', value: settings });
+  }
+
+  // Persisted PR cache per profile (stored in meta so DB_VERSION stays at 1)
+  async getProfilePrCache<T>(profileId: string): Promise<T | null> {
+    const rec = await this.getByKey<{ key: string; value: T }>(STORES.meta, `prs:${profileId}`);
+    return rec?.value ?? null;
+  }
+  async saveProfilePrCache<T>(profileId: string, value: T): Promise<void> {
+    await this.put(STORES.meta, { key: `prs:${profileId}`, value });
   }
 
   // Crash/reload recovery checkpoint (per spec: restore ride state after a reload).
@@ -646,6 +733,108 @@ class LocalStore {
     } catch {
       // Legacy cleanup is best-effort; IndexedDB is the source of truth.
     }
+  }
+
+  /**
+   * Exports all user IndexedDB data (profiles, routes, full ride recordings, workouts,
+   * learned resistance samples, and settings) into a portable JSON backup object.
+   * Large world bakes are omitted because they regenerate automatically from routes.
+   */
+  async exportBackup(): Promise<HomeRoadsBackup> {
+    const [profiles, routes, rides, workouts, resistanceSamples, settings] = await Promise.all([
+      this.getAll<Profile>(STORES.profiles),
+      this.getAll<Route>(STORES.routes),
+      this.getAll<Ride>(STORES.rides),
+      this.getAll<Workout>(STORES.workouts),
+      this.getAll<ResistanceSample>(STORES.resistance),
+      this.getSettings(),
+    ]);
+    return {
+      schema: BACKUP_SCHEMA_VERSION,
+      exportedAt: new Date().toISOString(),
+      profiles,
+      routes,
+      rides,
+      workouts,
+      resistanceSamples,
+      settings,
+    };
+  }
+
+  /**
+   * Restores a JSON backup into IndexedDB in either 'merge' (upsert alongside existing data)
+   * or 'replace' (wipe user stores before restoring) mode.
+   */
+  async importBackup(
+    input: string | HomeRoadsBackup,
+    mode: 'merge' | 'replace' = 'merge'
+  ): Promise<BackupImportSummary> {
+    const backup = parseBackupPayload(input);
+    const db = await this.open();
+
+    await new Promise<void>((resolve, reject) => {
+      const storeNames = [
+        STORES.profiles,
+        STORES.routes,
+        STORES.rides,
+        STORES.workouts,
+        STORES.resistance,
+        STORES.meta,
+      ];
+      const tx = db.transaction(storeNames, 'readwrite');
+      const profilesStore = tx.objectStore(STORES.profiles);
+      const routesStore = tx.objectStore(STORES.routes);
+      const ridesStore = tx.objectStore(STORES.rides);
+      const workoutsStore = tx.objectStore(STORES.workouts);
+      const resStore = tx.objectStore(STORES.resistance);
+      const metaStore = tx.objectStore(STORES.meta);
+
+      if (mode === 'replace') {
+        profilesStore.clear();
+        routesStore.clear();
+        ridesStore.clear();
+        workoutsStore.clear();
+        resStore.clear();
+        metaStore.delete(IDBKeyRange.bound(RIDE_SUMMARY_PREFIX, `${RIDE_SUMMARY_PREFIX}\uffff`));
+      }
+
+      for (const p of backup.profiles) {
+        if (p && typeof p.id === 'string') profilesStore.put(p);
+      }
+      for (const r of backup.routes) {
+        if (r && typeof r.id === 'string' && Array.isArray(r.points)) routesStore.put(r);
+      }
+      for (const ride of backup.rides) {
+        if (ride && typeof ride.id === 'string') {
+          const normalized: Ride = { ...ride, samples: Array.isArray(ride.samples) ? ride.samples : [] };
+          ridesStore.put(normalized);
+          metaStore.put(rideSummaryRecord(normalized));
+        }
+      }
+      for (const w of backup.workouts) {
+        if (w && typeof w.id === 'string' && Array.isArray(w.steps)) workoutsStore.put(w);
+      }
+      const cappedRes = backup.resistanceSamples.slice(-MAX_RESISTANCE_SAMPLES);
+      for (const s of cappedRes) {
+        if (s && typeof s.powerW === 'number') resStore.add(s);
+      }
+      metaStore.put({ key: 'settings', value: backup.settings });
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('Backup import aborted'));
+    });
+
+    // Ensure built-in presets and default profiles remain consistent if backup omitted them.
+    await this.init();
+
+    return {
+      profiles: backup.profiles.length,
+      routes: backup.routes.length,
+      rides: backup.rides.length,
+      workouts: backup.workouts.length,
+      resistanceSamples: Math.min(backup.resistanceSamples.length, MAX_RESISTANCE_SAMPLES),
+    };
   }
 }
 
